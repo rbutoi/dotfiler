@@ -2,7 +2,17 @@
 from .core import *
 from .core import _normalize_url
 from .virtual_fs import VirtualFS
-from nose.tools import eq_
+
+
+def eq_(expected, got, msg=None):
+    """Stand-in for nose.tools.eq_.
+
+    nose is unmaintained and does not import on Python 3.10+, which left this
+    suite unrunnable. Keeping the name and the (expected, got) argument order
+    means all existing call sites stay byte-identical.
+    """
+    assert expected == got, msg or '\nexpected: {0!r}\n     got: {1!r}'.format(
+        expected, got)
 
 
 base_dir = '/home/art/.dotfiles'
