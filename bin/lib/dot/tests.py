@@ -58,6 +58,14 @@ class FakeFilesystem(object):
     def rm(self, path):
         del self.structure[path]
 
+    def mkdir(self, path):
+        self.structure[path] = (True, None)
+
+    def symlink(self, source, link_name):
+        self.structure[link_name] = (False, source)
+
+    link = symlink
+
 
 def test_fakefs_realpath2():
     filesystem = FakeFilesystem("""
@@ -497,3 +505,118 @@ def test_osx_library_already_exists_and_we_should_symlink_into_it():
     actions = create_install_actions(base_dir, home_dir, tree, fs)
     eq_([('link', '/home/art/.dotfiles/osx/Library/KeyBindings', '/home/art/Library/KeyBindings'),
      ], actions)
+
+
+# START: regression tests for bugs found while forking
+
+
+def test_create_tree_empty_dir_stays_a_childless_dir():
+    """A trailing separator means an empty directory, i.e. a Dir with no children.
+
+    The recursion terminates on an empty first path *component*, not on an
+    empty entry list. Getting that wrong turns this into File('').
+    """
+    eq_([Dir('.zsh', envs=['base'], children=[])],
+        create_tree('base/.zsh/'))
+
+
+def test_tree_children_are_reusable():
+    """children must be a real list, not a lazily-consumed iterator."""
+    tree = create_tree('base/.zsh/aliases')
+    eq_(1, len(tree[0].children))
+    repr(tree)                              # used to consume children
+    eq_(1, len(tree[0].children))
+
+
+def test_ownership_is_bounded_at_a_path_separator():
+    """A sibling directory sharing base_dir's name prefix is not ours.
+
+    '/home/art/.dotfiles-backup/...' must not be adopted just because it
+    startswith('/home/art/.dotfiles').
+    """
+    filesystem = FakeFilesystem(
+        '/home/art/.zshrc -> /home/art/.dotfiles-backup/base/.zshrc')
+    tree = create_tree('base/.zshrc')
+
+    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    eq_([('error', 'File /home/art/.zshrc is a symlink to /home/art/.dotfiles-backup/base/.zshrc, please, remove it manually if you really want to replace it.')],
+        actions)
+
+
+def test_relative_symlink_value_resolves_before_ownership_test():
+    """os.readlink may return a relative path; resolve it before judging it.
+
+    The link lives in /home/art, so '.dotfiles/base/.zshrc' resolves to
+    /home/art/.dotfiles/base/.zshrc, which is ours: already-linked, not a
+    foreign symlink.
+    """
+    filesystem = FakeFilesystem(
+        '/home/art/.zshrc -> .dotfiles/base/.zshrc')
+    tree = create_tree('base/.zshrc')
+
+    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    eq_([('already-linked', '/home/art/.dotfiles/base/.zshrc', '/home/art/.zshrc')],
+        actions)
+
+
+def test_link_onto_an_intra_repo_symlink_is_already_linked():
+    """CLAUDE.md -> AGENTS.md inside the env must not make the link invisible.
+
+    Resolving the whole chain lands on AGENTS.md while source is CLAUDE.md, so
+    the old test matched nothing and emitted no action at all — the file was
+    silently unmanaged.
+    """
+    filesystem = FakeFilesystem("""
+    /home/art/CLAUDE.md -> /home/art/.dotfiles/base/CLAUDE.md
+    /home/art/.dotfiles/base/CLAUDE.md -> /home/art/.dotfiles/base/AGENTS.md
+    /home/art/.dotfiles/base/AGENTS.md
+    """)
+    tree = create_tree('base/CLAUDE.md')
+
+    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    eq_([('already-linked', '/home/art/.dotfiles/base/CLAUDE.md', '/home/art/CLAUDE.md')],
+        actions)
+
+
+def test_already_linked_is_recorded_in_the_ledger():
+    """An existing link must end up in created_links, or it can never be cleaned up."""
+    fs = FakeFilesystem('/home/art/.zshrc -> /home/art/.dotfiles/base/.zshrc')
+    actions = [('already-linked', '/home/art/.dotfiles/base/.zshrc', '/home/art/.zshrc')]
+
+    created_links = processor_real(actions, {}, fs)
+    eq_({'/home/art/.zshrc': '/home/art/.dotfiles/base/.zshrc'}, created_links)
+
+
+def test_virtualfs_subtree_stays_absent_after_rm_then_mkdir():
+    """rm+mkdir leaves the subtree reading as absent, and that is correct.
+
+    This pair is what create_install_actions emits when an intermediate
+    directory is one of our symlinks. Replacing the symlink with a real
+    directory leaves it empty, so nothing underneath exists any more — even
+    though the underlying filesystem, which reads fall through to, still
+    reports the symlink's old contents. See the note in virtual_fs.rm().
+    """
+    base_fs = FakeFilesystem("""
+    /home/art/.zsh/ -> /home/art/.dotfiles/base/.zsh
+    /home/art/.zsh/cache/some-cached-data
+    """)
+    fs = VirtualFS(base_fs)
+
+    fs.rm('/home/art/.zsh')
+    fs.mkdir('/home/art/.zsh')
+    eq_(False, fs.exists('/home/art/.zsh/cache'))
+
+
+def test_realfs_rm_tolerates_a_missing_path():
+    """Duplicate rm actions must not abort the run before the ledger is written."""
+    import tempfile
+    from .real_filesystem import RealFS
+
+    with tempfile.TemporaryDirectory() as tmp:
+        victim = tmp + '/gone'
+        RealFS().symlink(tmp, victim)
+        RealFS().rm(victim)
+        RealFS().rm(victim)                 # used to raise FileNotFoundError
+
+
+# END: regression tests

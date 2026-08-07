@@ -73,6 +73,11 @@ def processor_real(actions, created_links, fs):
             target, source))
 
     def already_linked(source, target):
+        # Record it. This used to only log, so a link that existed but was
+        # missing from the ledger could never get into it — the ledger
+        # structurally under-reported, and those links then became invisible to
+        # the dangling-link cleanup.
+        new_created_links[target] = source
         log_verbose('Symlink from {0} to {1} already exists'.format(
             target, source))
 
@@ -190,9 +195,47 @@ def create_tree_from_filesystem(base_dir, envs):
     return create_tree_from_text(text)
 
 
+def _within(path, root):
+    """True if path is root itself, or lies underneath it.
+
+    Deliberately not a bare prefix test: startswith('/x/.dots') also claims
+    '/x/.dots-backup/y', which would make us adopt and rewrite a symlink we do
+    not own.
+    """
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _resolve_link(link_path, raw_target):
+    """The absolute, normalized value of a symlink.
+
+    os.readlink can return a relative path. Every ownership test compares
+    against absolute environment roots, so a relative value has to be resolved
+    against the link's own directory first or it is silently judged foreign.
+    """
+    if raw_target is None:
+        return None
+    if not os.path.isabs(raw_target):
+        raw_target = os.path.join(os.path.dirname(link_path), raw_target)
+    return os.path.normpath(raw_target)
+
+
+def _owner(roots, path):
+    """The first root that contains path, or None if no root does."""
+    if path is None:
+        return None
+    for root in roots:
+        if _within(path, root):
+            return root
+    return None
+
+
 def create_install_actions(base_dir, home_dir, tree, filesystem):
     actions = []
     vfs = VirtualFS(filesystem)
+    # The set of trees we consider ours, and so may rewrite. Replaced with the
+    # configured environment roots once environments can live anywhere; while
+    # they are pinned under base_dir there is exactly one.
+    roots = [base_dir]
 
     def push_action(action, *args):
         action = (action,) + args
@@ -237,136 +280,81 @@ def create_install_actions(base_dir, home_dir, tree, filesystem):
         if len(envs) > 1:
             push_action('error', 'File {0} exists in more then one environments: {1}'.format(
                 os.path.join(*path), ', '.join(envs)))
-        else:
-            source = os.path.join(base_dir, envs[0], *path)
-            target = os.path.join(home_dir, *path)
+            return
 
-            # log_verbose('Checking if {target} can be linked to {source}'.format(
-            #     target=target,
-            #     source=source))
+        source = os.path.join(base_dir, envs[0], *path)
+        target = os.path.join(home_dir, *path)
 
-            if True:
-                exists = vfs.exists(target)
-                is_symlink = exists and vfs.is_symlink(target)
+        exists = vfs.exists(target)
+        is_symlink = exists and vfs.is_symlink(target)
 
-                target_dir = os.path.dirname(target)
-                in_symlinked_directory = vfs.realpath(target_dir) != target_dir
+        target_dir = os.path.dirname(target)
+        # This one genuinely wants the whole chain resolved.
+        in_symlinked_directory = vfs.realpath(target_dir) != target_dir
 
-                realpath = vfs.realpath(target)
-                already_linked = exists and realpath == source
+        raw_target = vfs.get_symlink_target(target) if is_symlink else None
+        link_target = _resolve_link(target, raw_target) if is_symlink else None
 
-                symlink_target = vfs.get_symlink_target(target) if is_symlink else None
-                symlink_outside_base_dir = is_symlink and not symlink_target.startswith(base_dir)
-                symlink_to_some_other_dotfile = (is_symlink
-                                                 and symlink_target.startswith(base_dir)
-                                                 and symlink_target != source)
+        # Compare the link's own single-level value against the exact string we
+        # would write. The old test was `vfs.realpath(target) == source`, which
+        # resolves the entire chain: for a link onto an intra-repo symlink (a
+        # repo's CLAUDE.md -> AGENTS.md) realpath lands on AGENTS.md while
+        # source is CLAUDE.md, so nothing matched, no branch fired, and the file
+        # was silently unmanaged — invisible even to --dry.
+        already_linked = is_symlink and link_target == source
 
+        owner = _owner(roots, link_target)
+        symlink_outside_envs = is_symlink and owner is None
+        symlink_to_some_other_dotfile = (is_symlink and owner is not None
+                                         and link_target != source)
 
+        if already_linked and not in_symlinked_directory:
+            push_action('already-linked', source, target)
 
-                if already_linked and not in_symlinked_directory:
-                    push_action('already-linked', source, target)
+        elif symlink_outside_envs:
+            push_action('error', 'File {0} is a symlink to {1}, please, remove it manually if you really want to replace it.'.format(
+                target, raw_target))
 
-                elif symlink_outside_base_dir:
-                    push_action('error', 'File {0} is a symlink to {1}, please, remove it manually if you really want to replace it.'.format(
-                        target, symlink_target))
+        elif not exists or symlink_to_some_other_dotfile or in_symlinked_directory:
+            # now, add actions to create all intermediate directories
+            # but only if there isn't such actions already
+            mkdirs = []
+            for i in range(1, len(path)):
+                dirname = os.path.join(home_dir, *path[:-i])
 
-                elif not exists or symlink_to_some_other_dotfile or in_symlinked_directory:
-                    # now, add actions to create all intermediate directories
-                    # but only if there isn't such actions already
-                    mkdirs = []
-                    for i in range(1, len(path)):
-                        dirname = os.path.join(home_dir, *path[:-i])
-
-                        if vfs.exists(dirname):
-                            if vfs.is_symlink(dirname):
-                                symlink_target = vfs.get_symlink_target(dirname)
-                                if symlink_target.startswith(base_dir):
-                                    push_action('rm', dirname)
-                                    push_action('mkdir', dirname)
-                                else:
-                                    push_action('error', 'Intermediate directory {0} is a symlink to {1}, please remove it manually.'.format(
-                                        dirname, symlink_target))
-                                    break
+                if vfs.exists(dirname):
+                    if vfs.is_symlink(dirname):
+                        raw_dir_target = vfs.get_symlink_target(dirname)
+                        dir_target = _resolve_link(dirname, raw_dir_target)
+                        if _owner(roots, dir_target) is not None:
+                            push_action('rm', dirname)
+                            push_action('mkdir', dirname)
                         else:
-                            action = ('mkdir', dirname)
-                            if action not in actions:
-                                mkdirs.insert(0, action)
-
-                    if not actions or actions[-1][0] != 'error':
-                        push_actions(mkdirs)
-
-                        if symlink_to_some_other_dotfile:
-                            push_action('rm', target)
-
-                        push_action('link', source, target)
+                            push_action('error', 'Intermediate directory {0} is a symlink to {1}, please remove it manually.'.format(
+                                dirname, raw_dir_target))
+                            break
                 else:
-                    ################## Other actions
-                    already_exists_but_not_symlink = exists and not is_symlink
+                    action = ('mkdir', dirname)
+                    if action not in actions:
+                        mkdirs.insert(0, action)
 
+            if not actions or actions[-1][0] != 'error':
+                push_actions(mkdirs)
 
-                    if symlink_to_some_other_dotfile:
-                        # TODO REMOVE
-                        push_action('rm', target)
-                        push_action('link', source, target)
+                if symlink_to_some_other_dotfile:
+                    push_action('rm', target)
 
+                push_action('link', source, target)
 
-                    if already_exists_but_not_symlink:
-                        alternatives = list(alternatives)
-                        if alternatives:
-                            for params in alternatives:
-                                process(*params)
-                        else:
-                            push_action('error', 'File {0} already exists, can\'t make symlink instead of it.'.format(target))
-
-
-
-            if False:
-                # для файлов, которые не внутри засимлинканой директории
-                if vfs.exists(target) and vfs.realpath(target) == target:
-                    # если сам файл не является симлинком, то это ошибка
-                    if not vfs.is_symlink(target):
-                        # TODO: REMOVE
-                        push_action('error', 'File {0} already exists, can\'t make symlink instead of it.'.format(target))
-                    else:
-                        symlink_target = vfs.get_symlink_target(target)
-                        if symlink_target.startswith(base_dir):
-                            if symlink_target == source:
-                                # TODO: REMOVE
-                                push_action('already-linked', source, target)
-                            else:
-                                # TODO: REMOVE
-                                push_action('rm', target)
-                                push_action('link', source, target)
-                        else:
-                            # TODO: REMOVE
-                            push_action('error', 'File {0} is a symlink to {1}, please, remove it manually if you really want to replace it.'.format(
-                                target, symlink_target))
-                else:
-                    # TODO: REMOVE
-                    # now, add actions to create all intermediate directories
-                    # but only if there isn't such actions already
-                    mkdirs = []
-                    for i in range(1, len(path)):
-                        dirname = os.path.join(home_dir, *path[:-i])
-
-                        if vfs.exists(dirname):
-                            if vfs.is_symlink(dirname):
-                                symlink_target = vfs.get_symlink_target(dirname)
-                                if symlink_target.startswith(base_dir):
-                                    push_action('rm', dirname)
-                                    push_action('mkdir', dirname)
-                                else:
-                                    push_action('error', 'Intermediate directory {0} is a symlink to {1}, please remove it manually.'.format(
-                                        dirname, symlink_target))
-                                    break
-                        else:
-                            action = ('mkdir', dirname)
-                            if action not in actions:
-                                mkdirs.insert(0, action)
-
-                    if not actions or actions[-1][0] != 'error':
-                        push_actions(mkdirs)
-                        push_action('link', source, target)
+        elif exists and not is_symlink:
+            # A real file is in the way. Try linking a parent directory instead
+            # (the ~/Library case), else report it.
+            alternatives = list(alternatives)
+            if alternatives:
+                for params in alternatives:
+                    process(*params)
+            else:
+                push_action('error', 'File {0} already exists, can\'t make symlink instead of it.'.format(target))
 
     for item in walk(tree):
         process(*item)

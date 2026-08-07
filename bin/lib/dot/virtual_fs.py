@@ -56,6 +56,24 @@ class VirtualFS(object):
         # remove all children
         subtree.clear()
 
+    # NOTE: `deleted` is deliberately never cleared, including by the mkdir()
+    # below that create_install_actions emits directly after an rm() when an
+    # intermediate directory turns out to be one of our symlinks.
+    #
+    # It looks like a bug and it is tempting to reset it. Don't. Reads for paths
+    # absent from this overlay fall through to the underlying filesystem, which
+    # still reports the pre-rm contents — so a node that reports "exists" again
+    # would report the *old* children of a directory that is now empty. Leaving
+    # it deleted makes the whole subtree read as absent, which is exactly right:
+    # rm'ing the symlink and mkdir'ing a real directory in its place leaves
+    # nothing inside. Resetting it makes
+    # test_actions_complex_example_where_intermediate_dir_is_symlink_to_other_dotfile_dir
+    # fail, and that test is correct.
+    #
+    # Doing this properly means marking the node opaque so children stop
+    # falling through, rather than resurrecting it. Not needed while no caller
+    # reorders actions.
+
     def mkdir(self, path):
         parts = self._split(path)
         subtree = self._overlay
@@ -64,10 +82,14 @@ class VirtualFS(object):
             subtree.setdefault(part, Node(subtree.full_path + '/' + part))
             subtree = subtree[part]
 
-    def link(self, source, target):
+    def symlink(self, source, target):
         source = self._create_path(source)
         target = self._create_path(target)
         target.symlink = source
+
+    # RealFS calls this symlink() and the action dispatcher calls it link().
+    # Keep both names so the two filesystems stay interchangeable.
+    link = symlink
 
     def exists(self, path):
         parts = self._split(path)
