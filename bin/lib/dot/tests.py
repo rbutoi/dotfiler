@@ -1,6 +1,6 @@
 # coding: utf-8
 from .core import *
-from .core import _normalize_url
+from .core import _normalize_url, _compile_ignore, _within
 from .virtual_fs import VirtualFS
 
 
@@ -18,6 +18,13 @@ def eq_(expected, got, msg=None):
 base_dir = '/home/art/.dotfiles'
 home_dir = '/home/art'
 create_tree = create_tree_from_text
+
+# EnvSet.legacy fabricates root = base_dir/label, which is exactly the old
+# layout — so every expected path in this file stays as it was and the suite
+# remains a real before/after equivalence check on the env-identity refactor.
+ENVS = EnvSet.legacy(base_dir,
+                     ['base', 'develop', 'new', 'old', 'osx', 'zsh'],
+                     ignore_patterns=[])
 
 
 class FakeFilesystem(object):
@@ -188,7 +195,7 @@ def test_actions_simple_link():
     """Нет такого файла - сделать симлинк."""
     filesystem = FakeFilesystem("")
     tree = create_tree("base/.zshrc")
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('link', '/home/art/.dotfiles/base/.zshrc', '/home/art/.zshrc')],
         actions)
 
@@ -197,7 +204,7 @@ def test_actions_already_linked():
     """Файл есть, это симлинк такой же как нужно создать - оставить как есть."""
     filesystem = FakeFilesystem("/home/art/.zshrc -> /home/art/.dotfiles/base/.zshrc")
     tree = create_tree("base/.zshrc")
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('already-linked', '/home/art/.dotfiles/base/.zshrc', '/home/art/.zshrc')],
         actions)
 
@@ -209,7 +216,7 @@ def test_actions_link_only_parent_dir():
     base/.zsh/aliases
     base/.zsh/functions
     """)
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('link', '/home/art/.dotfiles/base/.zsh', '/home/art/.zsh')],
         actions)
 
@@ -221,7 +228,7 @@ def test_actions_link_separate_files_from_different_modules():
     base/.zsh/conf.d/aliases
     develop/.zsh/conf.d/git-completions
     """)
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('mkdir', '/home/art/.zsh'),
          ('mkdir', '/home/art/.zsh/conf.d'),
          ('link', '/home/art/.dotfiles/base/.zsh/conf.d/aliases', '/home/art/.zsh/conf.d/aliases'),
@@ -236,7 +243,7 @@ def test_actions_same_file_in_different_evns_is_error():
     base/.zsh/aliases
     develop/.zsh/aliases
     """)
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('error', 'File .zsh/aliases exists in more then one environments: base, develop')],
         actions)
 
@@ -246,7 +253,7 @@ def test_actions_file_exists():
     filesystem = FakeFilesystem("/home/art/.zshrc")
     tree = create_tree("base/.zshrc")
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('error', 'File /home/art/.zshrc already exists, can\'t make symlink instead of it.')],
         actions)
 
@@ -256,7 +263,7 @@ def test_actions_link_exists_and_its_not_to_dotfiles():
     filesystem = FakeFilesystem("/home/art/.zshrc -> /home/art/.zsh/zshrc")
     tree = create_tree("base/.zshrc")
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('error', 'File /home/art/.zshrc is a symlink to /home/art/.zsh/zshrc, please, remove it manually if you really want to replace it.')],
         actions)
 
@@ -266,7 +273,7 @@ def test_actions_link_exists_and_it_is_to_some_other_dotfile():
     filesystem = FakeFilesystem("/home/art/.zshrc -> /home/art/.dotfiles/old/.zshrc")
     tree = create_tree("new/.zshrc")
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('rm', '/home/art/.zshrc'),
          ('link', '/home/art/.dotfiles/new/.zshrc', '/home/art/.zshrc')],
         actions)
@@ -280,7 +287,7 @@ def test_actions_intermediate_dir_is_symlink_to_outer_space():
     develop/.zsh/git-completions
     """)
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('error', 'Intermediate directory /home/art/.zsh is a symlink to /home/art/.other-dotfiles/.zsh, please remove it manually.')],
         actions)
 
@@ -293,7 +300,7 @@ def test_actions_intermediate_dir_is_symlink_to_other_dotfile_dir():
     develop/.zsh/git-completions
     """)
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('rm', '/home/art/.zsh'),
          ('mkdir', '/home/art/.zsh'),
          ('link', '/home/art/.dotfiles/base/.zsh/aliases', '/home/art/.zsh/aliases'),
@@ -318,7 +325,7 @@ def test_actions_complex_example_where_intermediate_dir_is_symlink_to_other_dotf
     develop/.zsh/conf.d/git-completions
     """)
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('rm', '/home/art/.zsh'),
          ('mkdir', '/home/art/.zsh'),
          ('link', '/home/art/.dotfiles/base/.zsh/cache', '/home/art/.zsh/cache'),
@@ -343,7 +350,7 @@ def test_actions_complex_example_where_intermediate_dir_exists_and_contains_some
     base/.emacs.d/init.el
     """)
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('link',
           '/home/art/.dotfiles/base/.emacs.d/config',
           '/home/art/.emacs.d/config'),
@@ -373,7 +380,7 @@ def test_actions_complex_when_dir_created_and_link_already_created_too():
     develop/.zsh/git-completions
     """)
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('already-linked', '/home/art/.dotfiles/base/.zsh/aliases', '/home/art/.zsh/aliases'),
          ('link', '/home/art/.dotfiles/develop/.zsh/git-completions', '/home/art/.zsh/git-completions'),
      ], actions)
@@ -502,7 +509,7 @@ def test_osx_library_already_exists_and_we_should_symlink_into_it():
     osx/Library/KeyBindings/DefaultKeyBinding.dict
     """)
 
-    actions = create_install_actions(base_dir, home_dir, tree, fs)
+    actions = create_install_actions(ENVS, home_dir, tree, fs)
     eq_([('link', '/home/art/.dotfiles/osx/Library/KeyBindings', '/home/art/Library/KeyBindings'),
      ], actions)
 
@@ -538,7 +545,7 @@ def test_ownership_is_bounded_at_a_path_separator():
         '/home/art/.zshrc -> /home/art/.dotfiles-backup/base/.zshrc')
     tree = create_tree('base/.zshrc')
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('error', 'File /home/art/.zshrc is a symlink to /home/art/.dotfiles-backup/base/.zshrc, please, remove it manually if you really want to replace it.')],
         actions)
 
@@ -554,7 +561,7 @@ def test_relative_symlink_value_resolves_before_ownership_test():
         '/home/art/.zshrc -> .dotfiles/base/.zshrc')
     tree = create_tree('base/.zshrc')
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('already-linked', '/home/art/.dotfiles/base/.zshrc', '/home/art/.zshrc')],
         actions)
 
@@ -573,7 +580,7 @@ def test_link_onto_an_intra_repo_symlink_is_already_linked():
     """)
     tree = create_tree('base/CLAUDE.md')
 
-    actions = create_install_actions(base_dir, home_dir, tree, filesystem)
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
     eq_([('already-linked', '/home/art/.dotfiles/base/CLAUDE.md', '/home/art/CLAUDE.md')],
         actions)
 
@@ -620,3 +627,64 @@ def test_realfs_rm_tolerates_a_missing_path():
 
 
 # END: regression tests
+
+
+# START: environment layer
+
+
+def test_envs_at_unrelated_absolute_roots():
+    """Environments need not share a parent directory."""
+    envset = EnvSet([Env('/srv/a', ignore_patterns=[]),
+                     Env('/opt/b', ignore_patterns=[])])
+    filesystem = FakeFilesystem("")
+    tree = create_tree("""
+    a/.zshrc
+    b/.bashrc
+    """)
+
+    actions = create_install_actions(envset, home_dir, tree, filesystem)
+    eq_([('link', '/opt/b/.bashrc', '/home/art/.bashrc'),
+         ('link', '/srv/a/.zshrc', '/home/art/.zshrc')],
+        actions)
+
+
+def test_env_label_defaults_to_basename_and_can_be_overridden():
+    eq_('dotfiles', Env('/home/art/dev/dotfiles', ignore_patterns=[]).label)
+    eq_('pub', Env('/home/art/dev/dotfiles', label='pub', ignore_patterns=[]).label)
+
+
+def test_duplicate_env_labels_are_rejected():
+    """Two repos named dotfiles in different parents would silently collide."""
+    try:
+        EnvSet([Env('/srv/dotfiles', ignore_patterns=[]),
+                Env('/opt/dotfiles', ignore_patterns=[])])
+    except ValueError as e:
+        assert 'share the label' in str(e), str(e)
+    else:
+        raise AssertionError('expected ValueError for duplicate labels')
+
+
+def test_envset_owns_is_bounded_at_a_separator():
+    envset = EnvSet([Env('/home/art/.dots', ignore_patterns=[])])
+    eq_('.dots', envset.owns('/home/art/.dots/dotfiles/.zshrc').label)
+    eq_('.dots', envset.owns('/home/art/.dots').label)
+    eq_(None, envset.owns('/home/art/.dots-backup/x'))
+    eq_(None, envset.owns('/home/art/elsewhere'))
+
+
+def test_ignore_patterns_are_anchored_basename_regexes():
+    """Locks in the historical semantics, quirks included."""
+    ignore = _compile_ignore(['readme.*', r'.*\.sw.'])
+    assert ignore.match('README.md') is not None      # case-insensitive
+    assert ignore.match('readme') is not None
+    assert ignore.match('.foo.swp') is not None
+    assert ignore.match('notes.md') is None
+    # A regex, not a glob: '.' matches any character. Kept deliberately.
+    assert _compile_ignore(['.gitignore']).match('agitignore') is not None
+
+
+def test_no_ignore_patterns_ignores_nothing():
+    eq_(None, _compile_ignore([]).match('anything'))
+
+
+# END: environment layer

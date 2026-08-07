@@ -3,17 +3,22 @@
 import sys
 import os
 
-DEFAULT_BASE_DIR = os.path.dirname(os.path.dirname(
+# Where this tool is installed. Two meanings used to be conflated in one
+# constant: the directory to import the vendored libraries from, and the
+# directory to look for environments in. Only the first is a property of the
+# tool, so only that one is derived from argv[0]. Environments are configured.
+TOOL_ROOT = os.path.dirname(os.path.dirname(
     os.path.realpath(sys.argv[0])))
-sys.path.insert(0, os.path.join(DEFAULT_BASE_DIR, 'bin', 'lib'))
+sys.path.insert(0, os.path.join(TOOL_ROOT, 'bin', 'lib'))
 DEFAULT_HOME_DIR = os.environ['HOME']
 
 __doc__ = """Dotfiles manager
 
 Usage:
-  dot update [--dry] [--verbose] [--base-dir=<base-dir>] [--home-dir=<home-dir>] [--skip-pull]
-  dot status [--base-dir=<base-dir>]
-  dot add [--base-dir=<base-dir>] [--verbose] <url>...
+  dot update [--dry] [--verbose] [--env=<path>]... [--base-dir=<dir>] [--home-dir=<dir>] [--state-dir=<dir>] [--skip-pull]
+  dot status [--verbose] [--env=<path>]... [--base-dir=<dir>]
+  dot envs [--json] [--env=<path>]... [--base-dir=<dir>] [--home-dir=<dir>] [--state-dir=<dir>]
+  dot add [--into=<dir>] [--env=<path>]... [--base-dir=<dir>] [--verbose] <url>...
   dot (-h | --help)
   dot --version
 
@@ -22,22 +27,42 @@ Options:
   --version                Show version.
   -v --verbose             More verbose output.
   --dry                    Don't make real modification, just print what will be done.
-  --base-dir=<base-dir>    Directory to search environments [default: {DEFAULT_BASE_DIR}].
-  --home-dir=<home-dir>    Directory, where files should be linked to [default: {DEFAULT_HOME_DIR}].
+  --env=<path>             Environment root. Repeatable. Overrides the config
+                           file; use it to bootstrap a machine.
+  --base-dir=<dir>         DEPRECATED. Treat every subdirectory of <dir> as an
+                           environment, which was the layout before config files.
+  --home-dir=<dir>         Directory, where files should be linked to [default: {DEFAULT_HOME_DIR}].
+  --state-dir=<dir>        Where to record the links we create
+                           [default: ~/.local/state/dotfiler].
+  --into=<dir>             Directory to clone new environments into.
+  --json                   Machine-readable output.
 
+Environments are declared in ~/.config/dotfiler/config.toml, plus conf.d/*.toml
+so a private repository can contribute its own without appearing in a public
+one:
+
+  [[env]]
+  path = "~/dev/dotfiles"
+  # label = "dotfiles"          # optional, defaults to the basename
+
+Set DOTFILER_CONFIG_DIR to look somewhere other than ~/.config/dotfiler.
 """.format(**locals())
 
 from docopt import docopt
 from dot import COMMANDS
+from dot import core
 from dot.logging import init_logging
 
 
 if __name__ == '__main__':
-    arguments = docopt(__doc__, version='dot 0.5.0')
+    arguments = docopt(__doc__, version='dot 0.6.0')
     init_logging(verbose=arguments.get('--verbose', False))
 
+    core.TOOL_ROOT = TOOL_ROOT
+
     for name, func in COMMANDS.items():
-        if arguments[name]:
-            func(arguments['--base-dir'],
-                 arguments['--home-dir'],
-                 arguments)
+        if arguments.get(name):
+            func(arguments)
+            # There was no break here, so any command name that collided with
+            # another truthy docopt key ran too.
+            break

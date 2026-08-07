@@ -5,12 +5,36 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 
 from itertools import groupby
 from .real_filesystem import RealFS
 from .virtual_fs import VirtualFS
 from .logging import (log_mkdir, log_link, log_verbose,
                       log_error, log_rm)
+
+
+# Where dotfiler itself is installed. Set by bin/dot, and refused as an
+# environment root: its bin/ would be linked over ~/bin.
+TOOL_ROOT = None
+
+# Patterns never linked out of any environment. These are the contents of the
+# .dotignore that upstream shipped in base_dir, now built in so that an
+# environment needs no configuration to behave sensibly. '.dotignore' is here so
+# that an environment's own ignore file is never itself linked.
+DEFAULT_IGNORE = (
+    'readme.*',
+    'news',
+    'licence',
+    'license',
+    'changelog.*',
+    '.gitignore',
+    'tags',
+    '.gitmodules',
+    r'.*\.sw.',
+    '.gitattributes',
+    r'\.dotignore',
+)
 
 
 class File(object):
@@ -161,38 +185,228 @@ def create_tree_from_text(text):
     return create_tree_from_entries(entries)
 
 
-def create_tree_from_filesystem(base_dir, envs):
-    ignored_dirs = {'.git'}
-    # read ignored files from file.
-    ignored_files_config = os.path.join(base_dir, '.dotignore')
-    ignored_files = []
+def _compile_ignore(patterns):
+    """Compile ignore patterns the way dotfiler always has.
 
-    if os.path.isfile(ignored_files_config):
-        with open(ignored_files_config) as f:
+    Each pattern is an implicitly fully-anchored, case-insensitive regex tested
+    against a *basename*: re.match anchors the start, the ')$' anchors the end.
+    They are regexes and not globs, so '.gitignore' also matches 'agitignore'.
+    Both quirks are kept deliberately — "fixing" either would change which
+    files the long-standing default patterns match.
+
+    No patterns compiles to '()$', which matches only the empty string, i.e.
+    ignores nothing. That is the historical behaviour when the file is absent.
+    """
+    return re.compile('(' + '|'.join(patterns) + ')$', re.I)
+
+
+def _read_ignore_file(path):
+    """Patterns from a .dotignore-style file: one per line, '#' comments.
+
+    Note rstrip() only, matching the original: a *leading* space is part of the
+    pattern and will silently never match.
+    """
+    patterns = []
+    if os.path.isfile(path):
+        with open(path) as f:
             for line in f:
-                file_name = line.rstrip()
-                # we only add non empty files and ignore comments starting with #
-                if file_name and not file_name.startswith('#'):
-                    ignored_files.append(file_name)
+                line = line.rstrip()
+                if line and not line.startswith('#'):
+                    patterns.append(line)
+    return patterns
 
-    ignored_files = '(' + "|".join(ignored_files) + ')$' #format for regex
-    ignored_files_re = re.compile(ignored_files, re.I)
 
-    base_dir_len = len(base_dir)
-    text = u''
-    for env in envs:
-        env_path = os.path.join(base_dir, env)
+class Env(object):
+    """One dotfiles repository, rooted at an arbitrary absolute path.
 
-        for root, dirs, files in os.walk(env_path):
+    `label` is an opaque short name, not a path fragment. It is what travels
+    through the file tree as the first component of each entry, so it must not
+    contain a path separator.
+    """
+
+    def __init__(self, root, label=None, ignore_patterns=DEFAULT_IGNORE,
+                 configured_root=None, source=None):
+        self.root = os.path.normpath(root).rstrip(os.sep) or os.sep
+        self.configured_root = configured_root or root
+        self.label = label or os.path.basename(self.root)
+        self.source = source            # config file this came from, for errors
+        self.ignore_patterns = list(ignore_patterns)
+        self.ignore_re = _compile_ignore(self.ignore_patterns)
+
+        if os.sep in self.label:
+            raise ValueError(
+                'Environment label {0!r} must not contain {1!r}'.format(
+                    self.label, os.sep))
+
+    def __repr__(self):
+        return 'Env: {0} -> {1}'.format(self.label, self.root)
+
+
+class EnvSet(object):
+    """The environments to link from, in the order they were configured."""
+
+    def __init__(self, envs):
+        self.envs = list(envs)
+        self._by_label = {}
+        for env in self.envs:
+            if env.label in self._by_label:
+                other = self._by_label[env.label]
+                raise ValueError(
+                    'Two environments share the label {0!r}: {1} and {2}. '
+                    'Give one of them an explicit, different label.'.format(
+                        env.label, other.root, env.root))
+            self._by_label[env.label] = env
+
+    def __iter__(self):
+        return iter(self.envs)
+
+    def __len__(self):
+        return len(self.envs)
+
+    def __repr__(self):
+        return 'EnvSet: [{0}]'.format(', '.join(repr(e) for e in self.envs))
+
+    @property
+    def roots(self):
+        return [env.root for env in self.envs]
+
+    def root_for(self, label):
+        return self._by_label[label].root
+
+    def owns(self, path):
+        """The environment containing path, or None."""
+        if path is None:
+            return None
+        for env in self.envs:
+            if _within(path, env.root):
+                return env
+        return None
+
+    @classmethod
+    def from_specs(cls, specs, global_patterns=DEFAULT_IGNORE):
+        """Build from (configured_path, label_or_None, source_or_None) triples.
+
+        Roots are expanded and realpath'd here, before anything compares them:
+        source paths are built by string-joining a root, so a root containing an
+        unresolved symlink component would never equal a resolved link value and
+        every run would churn.
+        """
+        envs = []
+        for spec in specs:
+            configured, label, source = spec
+            expanded = os.path.expanduser(os.path.expandvars(configured))
+            if not os.path.isabs(expanded):
+                raise ValueError(
+                    'Environment path must be absolute, got {0!r}{1}'.format(
+                        configured, ' (from {0})'.format(source) if source else ''))
+            root = os.path.realpath(expanded)
+            if not os.path.isdir(root):
+                raise ValueError(
+                    'Environment path {0!r} is not a directory{1}'.format(
+                        configured, ' (from {0})'.format(source) if source else ''))
+            if TOOL_ROOT and _within(root, os.path.realpath(TOOL_ROOT)):
+                raise ValueError(
+                    'Refusing to treat dotfiler\'s own directory {0} as an '
+                    'environment: it would link its bin/ over your ~/bin.'.format(root))
+            envs.append(Env(root, label=label, ignore_patterns=global_patterns,
+                            configured_root=configured, source=source))
+        return cls(envs)
+
+    @classmethod
+    def legacy(cls, base_dir, labels, ignore_patterns=None):
+        """Environments as direct subdirectories of base_dir.
+
+        The historical layout, kept so --base-dir keeps working and so the tests
+        can express the old expectations unchanged. Roots are *not* realpath'd:
+        the tests use synthetic paths, and this path is deprecated anyway.
+        """
+        if ignore_patterns is None:
+            ignore_patterns = _read_ignore_file(os.path.join(base_dir, '.dotignore'))
+        return cls([Env(os.path.join(base_dir, label), label=label,
+                        ignore_patterns=ignore_patterns)
+                    for label in labels])
+
+
+def _config_files(config_dir):
+    """config.toml, then conf.d/*.toml sorted. Same shape as mise and git."""
+    files = []
+    main = os.path.join(config_dir, 'config.toml')
+    if os.path.isfile(main):
+        files.append(main)
+    conf_d = os.path.join(config_dir, 'conf.d')
+    if os.path.isdir(conf_d):
+        files.extend(sorted(os.path.join(conf_d, name)
+                            for name in os.listdir(conf_d)
+                            if name.endswith('.toml')))
+    return files
+
+
+def _read_config(config_dir):
+    """Environment specs from the config directory, in file order."""
+    specs = []
+    for path in _config_files(config_dir):
+        with open(path, 'rb') as f:
+            data = tomllib.load(f)
+        entries = data.get('env') or []
+        if not isinstance(entries, list):
+            raise ValueError('{0}: [[env]] must be a list of tables'.format(path))
+        for entry in entries:
+            if 'path' not in entry:
+                raise ValueError('{0}: an [[env]] entry has no path'.format(path))
+            specs.append((entry['path'], entry.get('label'), path))
+    return specs
+
+
+def default_config_dir():
+    return (os.environ.get('DOTFILER_CONFIG_DIR')
+            or os.path.join(os.path.expanduser('~'), '.config', 'dotfiler'))
+
+
+def load_envset(args):
+    """Resolve which environments to operate on.
+
+    --env wins (bootstrap and escape hatch), then the config directory, then the
+    deprecated --base-dir subdirectory scan.
+    """
+    explicit = args.get('--env') or []
+    if explicit:
+        return EnvSet.from_specs([(path, None, '--env') for path in explicit])
+
+    config_dir = default_config_dir()
+    specs = _read_config(config_dir)
+    if specs:
+        patterns = list(DEFAULT_IGNORE) + _read_ignore_file(
+            os.path.join(config_dir, 'dotignore'))
+        return EnvSet.from_specs(specs, global_patterns=patterns)
+
+    base_dir = args.get('--base-dir')
+    if base_dir:
+        log_error('warning: --base-dir is deprecated; declare environments in '
+                  '{0}/config.toml instead.'.format(config_dir))
+        return EnvSet.legacy(base_dir, discover_legacy_envs(base_dir))
+
+    raise SystemExit(
+        'No environments configured. Looked for {0}/config.toml and '
+        '{0}/conf.d/*.toml.\nPass --env PATH (repeatable) to bootstrap, e.g.\n'
+        '    dot update --env ~/dev/dotfiles --env ~/dev/private-dots'.format(
+            config_dir))
+
+
+def create_tree_from_filesystem(envset):
+    ignored_dirs = {'.git'}
+    entries = []
+
+    for env in envset:
+        for root, dirs, files in os.walk(env.root):
             dirs[:] = [d for d in dirs if d not in ignored_dirs]
-            files[:] = [f for f in files if ignored_files_re.match(f) is None]
+            files[:] = [f for f in files if env.ignore_re.match(f) is None]
 
             for filename in files:
                 full_path = os.path.join(root, filename)
-                text += full_path[base_dir_len + 1:]
-                text += u'\n'
+                relative = os.path.relpath(full_path, env.root)
+                entries.append((tuple(relative.split(os.sep)), env.label))
 
-    return create_tree_from_text(text)
+    return create_tree_from_entries(entries)
 
 
 def _within(path, root):
@@ -229,13 +443,11 @@ def _owner(roots, path):
     return None
 
 
-def create_install_actions(base_dir, home_dir, tree, filesystem):
+def create_install_actions(envset, home_dir, tree, filesystem):
     actions = []
     vfs = VirtualFS(filesystem)
-    # The set of trees we consider ours, and so may rewrite. Replaced with the
-    # configured environment roots once environments can live anywhere; while
-    # they are pinned under base_dir there is exactly one.
-    roots = [base_dir]
+    # The trees we consider ours, and so may rewrite.
+    roots = envset.roots
 
     def push_action(action, *args):
         action = (action,) + args
@@ -282,7 +494,7 @@ def create_install_actions(base_dir, home_dir, tree, filesystem):
                 os.path.join(*path), ', '.join(envs)))
             return
 
-        source = os.path.join(base_dir, envs[0], *path)
+        source = os.path.join(envset.root_for(envs[0]), *path)
         target = os.path.join(home_dir, *path)
 
         exists = vfs.exists(target)
@@ -377,15 +589,18 @@ def create_actions_to_remove_broken_symlinks(created_links, fs):
     return results
 
 
-def _get_envs(base_dir):
-    """Searches installed environments in the base_dir.
+def discover_legacy_envs(base_dir):
+    """Environments as direct subdirectories of base_dir, sorted.
+
+    Deprecated: any stray directory becomes an environment, and 'bin' is
+    excluded only because that is where the tool used to live. Declare
+    environments in config.toml instead. Sorted because os.listdir order is
+    arbitrary and environment order should not be.
     """
     ignored_dirs = ['.git', 'bin']
-    envs = os.listdir(base_dir)
-    envs = [env
-            for env in envs
-            if os.path.isdir(os.path.join(base_dir, env)) and env not in ignored_dirs]
-    return envs
+    return sorted(env for env in os.listdir(base_dir)
+                  if os.path.isdir(os.path.join(base_dir, env))
+                  and env not in ignored_dirs)
 
 
 def _current_env_has_remote_upstream():
@@ -400,12 +615,12 @@ def _current_env_has_remote_upstream():
     return False
 
 
-def make_pull(base_dir, env):
+def make_pull(env):
     pwd = os.getcwd()
     try:
-        os.chdir(os.path.join(base_dir, env))
+        os.chdir(env.root)
         if _current_env_has_remote_upstream():
-            log_verbose('Making pull in "{0}":'.format(env))
+            log_verbose('Making pull in "{0}":'.format(env.label))
             process = subprocess.Popen(['git', 'pull'],
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    encoding='utf-8')
@@ -415,37 +630,30 @@ def make_pull(base_dir, env):
         os.chdir(pwd)
 
 
-def update(base_dir, home_dir, args,
-            processor=None,
-            tree_builder=None):
+def update(args, processor=None, tree_builder=None):
     dry_run = args['--dry']
-    envs = _get_envs(base_dir)
+    home_dir = args['--home-dir']
+    envset = load_envset(args)
 
     if not args['--skip-pull']:
-        for env in envs:
-            make_pull(base_dir, env)
+        for env in envset:
+            make_pull(env)
 
     # create a files tree
     if tree_builder is None:
         tree_builder = create_tree_from_filesystem
-    tree = tree_builder(base_dir, envs)
+    tree = tree_builder(envset)
 
     fs = RealFS()
 
     # now, generate 'rm' actions for broken symlinks, among created
     # during previous 'dot update' invocation
-    created_links_filename = os.path.join(base_dir, '.created-links')
-    if os.path.exists(created_links_filename):
-        with open(created_links_filename) as f:
-            created_links = dict((line.strip().split(' -> '))
-                                 for line in f.readlines())
-            remove_actions = create_actions_to_remove_broken_symlinks(created_links, fs)
-    else:
-        created_links = {}
-        remove_actions = []
+    created_links_filename = ledger_path(args)
+    created_links = read_ledger(created_links_filename, args)
+    remove_actions = create_actions_to_remove_broken_symlinks(created_links, fs)
 
     # next, generate actions to create necessary symlinks
-    actions = create_install_actions(base_dir, home_dir, tree, fs)
+    actions = create_install_actions(envset, home_dir, tree, fs)
 
     if processor is None:
         processor = processor_dry if dry_run else processor_real
@@ -453,20 +661,103 @@ def update(base_dir, home_dir, args,
     created_links = processor(remove_actions + actions, created_links, fs)
 
     if not dry_run:
-        with open(created_links_filename, 'w') as f:
-            f.writelines('{0} -> {1}\n'.format(*item)
-                         for item in sorted(created_links.items()))
+        write_ledger(created_links_filename, created_links)
 
 
-def status(base_dir, home_dir, args):
-    envs = _get_envs(base_dir)
+def ledger_path(args):
+    """Where the record of the links we created lives.
+
+    Machine state, so ~/.local/state and not ~/.config: a restored config backup
+    must not resurrect another machine's link ledger.
+    """
+    state_dir = (args.get('--state-dir')
+                 or os.environ.get('DOTFILER_STATE_DIR')
+                 or os.path.join('~', '.local', 'state', 'dotfiler'))
+    # expanduser matters: docopt hands back its [default: ~/...] as a literal
+    # string, which would otherwise create a directory actually named '~'.
+    state_dir = os.path.expanduser(os.path.expandvars(state_dir))
+    return os.path.join(state_dir, 'created-links')
+
+
+def _parse_ledger(path):
+    links = {}
+    with open(path) as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(' -> ')
+            if len(parts) != 2:
+                # A path containing ' -> ' used to raise ValueError here and
+                # take the whole run down.
+                log_error('{0}:{1}: unparseable ledger line, ignoring: {2}'.format(
+                    path, lineno, line))
+                continue
+            links[parts[0]] = parts[1]
+    return links
+
+
+def read_ledger(path, args=None):
+    if os.path.exists(path):
+        return _parse_ledger(path)
+
+    # Fallback so an existing installation keeps its history when the ledger
+    # moves out of base_dir. Read-only: the next write goes to the new path.
+    base_dir = (args or {}).get('--base-dir')
+    if base_dir:
+        legacy = os.path.join(base_dir, '.created-links')
+        if os.path.exists(legacy):
+            log_verbose('reading link ledger from {0}; it will be written to '
+                        '{1} from now on.'.format(legacy, path))
+            return _parse_ledger(legacy)
+    return {}
+
+
+def write_ledger(path, created_links):
+    directory = os.path.dirname(path)
+    if directory and not os.path.isdir(directory):
+        os.makedirs(directory)
+    with open(path, 'w') as f:
+        f.writelines('{0} -> {1}\n'.format(*item)
+                     for item in sorted(created_links.items()))
+
+
+def envs(args):
+    """Print the resolved environments, for humans or for other tools.
+
+    The JSON form exports the *compiled* ignore regex on purpose, so consumers
+    (dot_adopt.py) never have to reimplement how patterns are assembled.
+    """
+    envset = load_envset(args)
+
+    if args.get('--json'):
+        import json
+        print(json.dumps({
+            'version': 1,
+            'home_dir': args['--home-dir'],
+            'state_dir': os.path.dirname(ledger_path(args)),
+            'envs': [{'label': env.label,
+                      'root': env.root,
+                      'configured_root': env.configured_root,
+                      'source': env.source,
+                      'ignore_regex': env.ignore_re.pattern,
+                      'ignore_flags': ['IGNORECASE']}
+                     for env in envset],
+        }, indent=2))
+        return
+
+    for env in envset:
+        print('{0}\t{1}'.format(env.label, env.root))
+
+
+def status(args):
+    envset = load_envset(args)
 
     cwd = os.getcwd()
 
     try:
-        for env in envs:
-            full_path = os.path.join(base_dir, env)
-            os.chdir(full_path)
+        for env in envset:
+            os.chdir(env.root)
 
             if os.path.exists('.git'):
                 lines = []
@@ -489,17 +780,17 @@ def status(base_dir, home_dir, args):
                         else:
                             return line
 
-                    new_lines = [line for line in stdout.split('\n')]
-                    new_lines = map(replace_ahead, new_lines)
-                    new_lines = filter(None, new_lines)
-                    lines.extend(new_lines)
+                    # replace_ahead returns None for '##' lines with no ahead
+                    # count; filter(None, ...) drops those and empty strings.
+                    new_lines = [replace_ahead(line) for line in stdout.split('\n')]
+                    lines.extend(line for line in new_lines if line)
 
                 # and finally, print all findings
                 if lines:
-                    print(env)
+                    print(env.label)
                     print('\n'.join('  ' + line for line in lines))
             else:
-                print(env)
+                print(env.label)
                 print('  Is not version controlled.')
 
     finally:
@@ -536,24 +827,60 @@ def _add_url(url):
 
     if os.path.exists(env):
         log_error('Environment "{0}" already exists.'.format(env))
-    else:
-        log_verbose('Cloning repository "{0} to "{1}" dir.'.format(url, env))
-        process = subprocess.check_call(['git', 'clone', url, env])
+        return None
+    log_verbose('Cloning repository "{0} to "{1}" dir.'.format(url, env))
+    subprocess.check_call(['git', 'clone', url, env])
+    return env
 
 
-def add(base_dir, home_dir, args):
-    urls = args['<url>']
+def _default_clone_parent(args):
+    """Where to clone a new environment.
 
-    original_cwd = os.getcwd()
-    os.chdir(base_dir)
+    Environments no longer have to share a parent, so there is no base_dir to
+    default to. Use --into, else the parent of the first configured environment,
+    which is the common case (they live side by side in ~/dev).
+    """
+    into = args.get('--into')
+    if into:
+        return os.path.expanduser(os.path.expandvars(into))
 
     try:
+        envset = load_envset(args)
+    except SystemExit:
+        envset = None
+    if envset and len(envset):
+        return os.path.dirname(envset.envs[0].root)
+
+    raise SystemExit('Nowhere to clone into. Pass --into DIR.')
+
+
+def add(args):
+    urls = args['<url>']
+    parent = _default_clone_parent(args)
+
+    original_cwd = os.getcwd()
+    os.chdir(parent)
+
+    added = []
+    try:
         for url in urls:
-            _add_url(url)
+            name = _add_url(url)
+            if name:
+                added.append(os.path.join(parent, name))
     finally:
         os.chdir(original_cwd)
+
+    if added:
+        # Deliberately not editing the config: it is usually a tracked file in
+        # one of the repositories, so the user should decide which one, and
+        # whether the path belongs in the public or the private config.
+        print('\nCloned. Add to {0}/config.toml (or conf.d/*.toml) to enable:\n'.format(
+            default_config_dir()))
+        for root in added:
+            print('[[env]]\npath = "{0}"\n'.format(root))
 
 
 COMMANDS = dict(update=update,
                 status=status,
-                add=add)
+                add=add,
+                envs=envs)
