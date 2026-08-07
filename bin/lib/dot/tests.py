@@ -795,3 +795,102 @@ def test_prune_does_not_touch_paths_outside_configured_envs():
 
 
 # END: per-env ignore and prune
+
+
+# START: dot-relocate
+
+
+def _load_relocate():
+    """bin/dot-relocate is a script, not a module; load it by path."""
+    import importlib.machinery
+    import importlib.util
+    import pathlib
+    path = pathlib.Path(__file__).resolve().parents[2] / 'dot-relocate'
+    # An explicit loader: spec_from_file_location returns None for a filename
+    # with no recognised extension, and this one is a bare executable.
+    loader = importlib.machinery.SourceFileLoader('dot_relocate', str(path))
+    spec = importlib.util.spec_from_loader('dot_relocate', loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_relocate_finds_links_into_the_moving_root_only():
+    import tempfile
+    rel = _load_relocate()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        env = os.path.join(tmp, 'env')
+        other = os.path.join(tmp, 'other')
+        home = os.path.join(tmp, 'home')
+        os.makedirs(os.path.join(home, 'deep', 'er'))
+        os.makedirs(env)
+        os.makedirs(other)
+        for d in (env, other):
+            open(os.path.join(d, 'f'), 'w').close()
+
+        os.symlink(os.path.join(env, 'f'), os.path.join(home, 'wanted'))
+        os.symlink(os.path.join(env, 'f'), os.path.join(home, 'deep', 'er', 'wanted2'))
+        os.symlink(os.path.join(other, 'f'), os.path.join(home, 'unwanted'))
+        # A sibling whose name merely shares the prefix must not match.
+        os.symlink(env + '-backup/f', os.path.join(home, 'prefix-trap'))
+
+        found = rel.find_links(home, [env], max_depth=8)
+        eq_(sorted([os.path.join(home, 'wanted'),
+                    os.path.join(home, 'deep', 'er', 'wanted2')]),
+            sorted(link for link, _, _ in found))
+
+
+def test_relocate_rewrites_a_link_atomically_without_following_it():
+    import tempfile
+    rel = _load_relocate()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        old = os.path.join(tmp, 'old')
+        new = os.path.join(tmp, 'new')
+        os.makedirs(old)
+        os.makedirs(new)
+        open(os.path.join(new, 'f'), 'w').close()
+
+        link = os.path.join(tmp, 'link')
+        os.symlink(os.path.join(old, 'f'), link)          # dangling for now
+
+        rel.rewrite_link(link, os.path.join(old, 'f'), old, new)
+        eq_(os.path.join(new, 'f'), os.readlink(link))
+        eq_(True, os.path.exists(link))                   # resolves now
+        eq_(False, os.path.lexists(link + '.dotreloc'))   # no leftover temp
+
+
+def test_relocate_link_rewrite_is_idempotent():
+    """A re-run must leave an already-rewritten link alone, so a crash resumes."""
+    import tempfile
+    rel = _load_relocate()
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        old, new = os.path.join(tmp, 'old'), os.path.join(tmp, 'new')
+        os.makedirs(new)
+        link = os.path.join(tmp, 'link')
+        os.symlink(os.path.join(new, 'f'), link)
+
+        # find_links is what makes it idempotent: nothing still names `old`.
+        eq_([], rel.find_links(tmp, [old], max_depth=8))
+
+
+def test_relocate_rewrites_only_matching_ledger_entries():
+    import tempfile
+    rel = _load_relocate()
+    with tempfile.TemporaryDirectory() as tmp:
+        ledger = os.path.join(tmp, 'created-links')
+        with open(ledger, 'w') as f:
+            f.write('/home/me/.zshrc -> /old/env/.zshrc\n')
+            f.write('/home/me/.vimrc -> /elsewhere/.vimrc\n')
+
+        changed = rel.rewrite_ledger(ledger, [('/old/env', '/new/env')])
+        eq_(1, changed)
+        with open(ledger) as f:
+            eq_(['/home/me/.zshrc -> /new/env/.zshrc',
+                 '/home/me/.vimrc -> /elsewhere/.vimrc'],
+                f.read().splitlines())
+
+
+# END: dot-relocate

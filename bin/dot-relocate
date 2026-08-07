@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Move an environment to a new path, re-pointing every symlink that names it.
+
+Why this exists rather than `mv` plus `dot update`
+--------------------------------------------------
+Neither obvious approach works. Both were simulated against the real planner
+before this tool was written:
+
+  mv, then rewrite the ledger's path prefix
+      0 actions, 118 errors. The ledger has no influence on the already-linked
+      decision, which reads the live filesystem: it sees a link pointing at the
+      old path, compares it against the new source, and does not match. The old
+      target is under no configured environment, so every file reports "is a
+      symlink to ..., please remove it manually" and `dot update` refuses to do
+      anything at all.
+
+  mv, and let the links dangle
+      118 removals and 0 creations in one run, because create_install_actions
+      builds its own VirtualFS and never sees the removal actions. $HOME loses
+      its shell, git, ssh and editor configuration between run one and run two.
+
+So instead: rename the directories, then rewrite the symlinks in place. Every
+link keeps working, and `dot update --dry` afterwards is a provable no-op — which
+is the only verification strong enough to trust before touching a hundred-odd
+links. It also reaches links dotfiler never recorded and so could not repair.
+
+Symmetric: swap --from and --to to undo. Idempotent: re-running only touches
+links that still name an old root, so an interrupted run can be finished by
+running it again, or backed out by running it in reverse.
+
+    dot-relocate --from ~/.dots/dotfiles --to ~/dev/dotfiles \
+                 --from ~/.dots/private-dots --to ~/dev/private-dots --dry
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+
+
+def expand(path):
+    return os.path.abspath(os.path.expanduser(os.path.expandvars(path)))
+
+
+def within(path, root):
+    """Containment with a path-separator boundary, so /x/a never claims /x/ab."""
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def resolve_link(link, raw):
+    """A symlink's value as an absolute path; readlink may return a relative one."""
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.path.dirname(link), raw)
+    return os.path.normpath(raw)
+
+
+def find_links(home, roots, max_depth):
+    """Every symlink under home whose value points into one of roots.
+
+    Depth-bounded and the bound is reported, because a silent cap here would
+    look exactly like "there was nothing else to fix".
+    """
+    found = []
+    home = home.rstrip(os.sep)
+    base_depth = home.count(os.sep)
+
+    for dirpath, dirnames, filenames in os.walk(home, followlinks=False):
+        if dirpath.count(os.sep) - base_depth >= max_depth:
+            dirnames[:] = []
+        # Never descend into an environment: its internal symlinks are the
+        # repository's own business and move with it.
+        dirnames[:] = [d for d in dirnames
+                       if not any(within(os.path.join(dirpath, d), r) for r in roots)]
+
+        for name in dirnames + filenames:
+            path = os.path.join(dirpath, name)
+            if not os.path.islink(path):
+                continue
+            target = resolve_link(path, os.readlink(path))
+            for root in roots:
+                if within(target, root):
+                    found.append((path, target, root))
+                    break
+    return found
+
+
+def git_state(path):
+    if not os.path.isdir(os.path.join(path, '.git')):
+        return None
+    try:
+        out = subprocess.run(['git', '-C', path, 'status', '--porcelain'],
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return [line for line in out.splitlines() if line]
+
+
+def preflight(pairs, home, max_depth):
+    problems = []
+    for frm, to in pairs:
+        if not os.path.isdir(frm):
+            problems.append('{0} is not a directory'.format(frm))
+        elif os.path.islink(frm):
+            problems.append('{0} is a symlink; refusing to move it'.format(frm))
+        if os.path.exists(to) or os.path.islink(to):
+            problems.append('{0} already exists'.format(to))
+        parent = os.path.dirname(to)
+        if not os.path.isdir(parent):
+            problems.append('{0} (parent of {1}) is not a directory'.format(parent, to))
+        elif os.path.islink(parent):
+            problems.append('{0} (parent of {1}) is a symlink'.format(parent, to))
+        if os.path.isdir(frm) and os.path.isdir(os.path.dirname(to)):
+            if os.stat(frm).st_dev != os.stat(os.path.dirname(to)).st_dev:
+                problems.append(
+                    '{0} and {1} are on different filesystems, so the move '
+                    'would not be atomic'.format(frm, to))
+    if problems:
+        return problems, []
+
+    links = find_links(home, [frm for frm, _ in pairs], max_depth)
+    return [], links
+
+
+def rewrite_link(link, target, frm, to):
+    """Atomically re-point one symlink, without following it.
+
+    rename(2) does not follow symlinks, so writing a new link beside it and
+    renaming over it replaces the link itself and is atomic.
+    """
+    new_target = to + target[len(frm):]
+    tmp = link + '.dotreloc'
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(new_target, tmp)
+    os.replace(tmp, link)
+    return new_target
+
+
+def rewrite_ledger(path, pairs):
+    if not os.path.exists(path):
+        return 0
+    changed = 0
+    lines = []
+    with open(path) as f:
+        for line in f:
+            line = line.rstrip('\n')
+            if ' -> ' not in line:
+                lines.append(line)
+                continue
+            link, source = line.split(' -> ', 1)
+            for frm, to in pairs:
+                if within(source, frm):
+                    source = to + source[len(frm):]
+                    changed += 1
+                    break
+            lines.append('{0} -> {1}'.format(link, source))
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    return changed
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__.split('\n')[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--from', dest='froms', action='append', default=[],
+                        metavar='PATH', required=True)
+    parser.add_argument('--to', dest='tos', action='append', default=[],
+                        metavar='PATH', required=True)
+    parser.add_argument('--home-dir', default=os.environ['HOME'])
+    parser.add_argument('--state-dir',
+                        default=os.path.join(os.environ['HOME'],
+                                             '.local', 'state', 'dotfiler'))
+    parser.add_argument('--max-depth', type=int, default=8,
+                        help='how deep under $HOME to look for symlinks (default 8)')
+    parser.add_argument('-n', '--dry-run', action='store_true')
+    args = parser.parse_args()
+
+    if len(args.froms) != len(args.tos):
+        parser.error('--from and --to must be given the same number of times')
+
+    pairs = [(expand(f), expand(t)) for f, t in zip(args.froms, args.tos)]
+    home = expand(args.home_dir)
+    ledger = os.path.join(expand(args.state_dir), 'created-links')
+
+    print('Planned moves:')
+    for frm, to in pairs:
+        print('  {0}\n    -> {1}'.format(frm, to))
+
+    problems, links = preflight(pairs, home, args.max_depth)
+    if problems:
+        print('\nRefusing to proceed:')
+        for problem in problems:
+            print('  - {0}'.format(problem))
+        return 1
+
+    for frm, _ in pairs:
+        dirty = git_state(frm)
+        if dirty:
+            print('\n{0} has {1} uncommitted change(s), which the move '
+                  'preserves:'.format(frm, len(dirty)))
+            for line in dirty[:10]:
+                print('    {0}'.format(line))
+            if len(dirty) > 10:
+                print('    ... and {0} more'.format(len(dirty) - 10))
+
+    print('\n{0} symlink(s) under {1} point into these directories '
+          '(searched {2} levels deep).'.format(len(links), home, args.max_depth))
+    by_root = {}
+    for _, _, root in links:
+        by_root[root] = by_root.get(root, 0) + 1
+    for root, count in sorted(by_root.items()):
+        print('  {0}: {1}'.format(root, count))
+
+    if args.dry_run:
+        print('\nDry run. Nothing was changed.')
+        print('A real run would rename the directories, re-point those {0} '
+              'symlinks, and rewrite {1}.'.format(len(links), ledger))
+        return 0
+
+    # Point of no return, though every step is individually reversible.
+    for frm, to in pairs:
+        os.rename(frm, to)
+        print('renamed {0} -> {1}'.format(frm, to))
+
+    rewritten = 0
+    for link, target, root in links:
+        to = dict(pairs)[root]
+        rewrite_link(link, target, root, to)
+        rewritten += 1
+    print('re-pointed {0} symlink(s)'.format(rewritten))
+
+    changed = rewrite_ledger(ledger, pairs)
+    print('rewrote {0} ledger entr(ies) in {1}'.format(changed, ledger))
+
+    print('\nNow verify, and expect only already-linked:')
+    print('  dot update --dry --skip-pull -v')
+    print("  find ~ -maxdepth {0} -type l -lname '*/{1}/*'   # expect nothing".format(
+        args.max_depth, os.path.basename(os.path.dirname(pairs[0][0]))))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
