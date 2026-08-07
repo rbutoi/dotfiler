@@ -63,7 +63,12 @@ if __name__ == '__main__':
 
     for name, func in COMMANDS.items():
         if arguments.get(name):
-            func(arguments)
+            try:
+                func(arguments)
+            except ValueError as e:
+                # Misconfiguration is a normal failure mode — a moved or
+                # mistyped environment path — so report it, don't traceback.
+                sys.exit('dot: {0}'.format(e))
             # There was no break here, so any command name that collided with
             # another truthy docopt key ran too.
             break
