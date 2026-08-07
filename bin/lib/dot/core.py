@@ -16,7 +16,11 @@ from .logging import (log_mkdir, log_link, log_verbose,
 class File(object):
     def __init__(self, name, envs):
         self.name = name
-        self.envs = envs
+        # Sorted so the 'exists in more then one environments' message is
+        # reproducible. Dir used to use list(set(...)) — arbitrary order — and
+        # File did not dedupe at all. Only ever read for that message and for a
+        # len() check, so the specific order is cosmetic; determinism is not.
+        self.envs = sorted(set(envs))
 
     def __repr__(self):
         return 'File: ({0})/{1}'.format(
@@ -32,14 +36,16 @@ class File(object):
 class Dir(object):
     def __init__(self, name, envs, children=None):
         self.name = name
-        self.envs = list(set(envs))
-        self.children = children or []
+        self.envs = sorted(set(envs))       # see File.__init__
+        self.children = list(children) if children else []
 
     def __repr__(self):
+        # list() because children used to be a py3 filter object, which repr()
+        # would consume: printing a tree silently emptied it.
         return 'Dir: ({0})/{1}/[{2}]'.format(
             '|'.join(self.envs),
             self.name,
-            ', '.join(map(repr, self.children)))
+            ', '.join(repr(child) for child in list(self.children)))
 
     def __eq__(self, right):
         return (isinstance(right, Dir) and
@@ -94,45 +100,60 @@ def processor_dry(actions, created_links, fs):
     return created_links
 
 
+def create_tree_from_entries(entries):
+    """Build the file tree from (relpath_tuple, env_label) pairs.
+
+    Sorting by the relpath alone — deliberately excluding the env label — is
+    what makes groupby() below see the same relative path from two different
+    environments as one adjacent group. That is the conflict detector, so do
+    not "improve" the sort key to include the label.
+
+    Tuples rather than the old newline+os.sep joined string: that round-trip
+    was lossy (a filename containing a newline corrupted the tree) and existed
+    only to serve the text-based test helper, which now goes through
+    create_tree_from_text().
+    """
+    return _build_tree(sorted(entries, key=lambda entry: entry[0]))
+
+
+def _build_tree(entries):
+    # Drop entries with nothing left to consume. The test is on the first
+    # *component*, not on the tuple: a path ending in os.sep yields a trailing
+    # empty component, and it is hitting that empty component which terminates
+    # the recursion and leaves an empty directory as a childless Dir. Using a
+    # plain `if not entries` here instead would turn it into a File('').
+    entries = [entry for entry in entries if entry[0] and entry[0][0]]
+    if not entries:
+        return []
+
+    result = []
+    for name, group in groupby(entries, key=lambda entry: entry[0][0]):
+        group = list(group)
+        labels = [label for _, label in group]
+        # `len(rel) > 1` is equivalent to the original's "tail is a non-empty
+        # list", which counts a lone trailing empty component as remaining
+        # work — hence the childless-Dir case above.
+        remainder = [(rel[1:], label) for rel, label in group if len(rel) > 1]
+        result.append(Dir(name, labels, children=_build_tree(remainder))
+                      if remainder
+                      else File(name, labels))
+    return result
+
+
 def create_tree_from_text(text):
-    head = lambda item: item[0]
-    tail = lambda item: item[1:]
+    """Build a tree from a newline-separated "env_label<sep>relative/path" list.
 
-    # parse text
-    lines = (line.strip() for line in text.split('\n'))
-    lines = [line.split(os.sep) for line in lines if line]
-    lines.sort(key=lambda x: x[1:])
-
-    # extract environments, they are first level directories
-    envs = map(head, lines)
-    lines = map(tail, lines)
-
-    # now, each item in lines will be tuple, where second item it's env
-    lines = zip(lines, envs)
-    extract_envs = lambda lines: [line[1] for line in lines]
-
-    def process(*lines):
-        if not filter(lambda x: x[0][0], lines):
-            return ()
-        else:
-
-            grouped = groupby(lines, key=lambda line: line[0][0]) # group by first path item
-            # make it lists, not iterators
-            grouped = [(key, list(items))
-                        for key, items in grouped]
-
-            # here is we are doing woodoo magick with items in pipeline
-            grouped = [(key,
-                        filter(lambda x: x[0], [(tail(item[0]), item[1]) for item in items]),
-                        extract_envs(items))
-                       for key, items in grouped]
-
-            grouped = [Dir(key, envs, children=process(*reminder)) if reminder else File(key, envs)
-                       for key, reminder, envs in grouped]
-            grouped = filter(None, grouped)
-            return grouped
-
-    return process(*lines)
+    Test helper. Production builds trees from the filesystem instead, via
+    create_tree_from_filesystem().
+    """
+    entries = []
+    for line in text.split('\n'):
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(os.sep)
+        entries.append((tuple(parts[1:]), parts[0]))
+    return create_tree_from_entries(entries)
 
 
 def create_tree_from_filesystem(base_dir, envs):
