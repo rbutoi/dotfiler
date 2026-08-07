@@ -308,7 +308,13 @@ class EnvSet(object):
                 raise ValueError(
                     'Refusing to treat dotfiler\'s own directory {0} as an '
                     'environment: it would link its bin/ over your ~/bin.'.format(root))
-            envs.append(Env(root, label=label, ignore_patterns=global_patterns,
+            # The environment's own .dotignore, merged after the global
+            # patterns. This is the point of the whole exercise: a repository
+            # can say "never link this" in a file it owns, instead of in one
+            # belonging to this tool.
+            patterns = list(global_patterns) + _read_ignore_file(
+                os.path.join(root, '.dotignore'))
+            envs.append(Env(root, label=label, ignore_patterns=patterns,
                             configured_root=configured, source=source))
         return cls(envs)
 
@@ -431,6 +437,23 @@ def _resolve_link(link_path, raw_target):
     if not os.path.isabs(raw_target):
         raw_target = os.path.join(os.path.dirname(link_path), raw_target)
     return os.path.normpath(raw_target)
+
+
+def _resolve_parents(path):
+    """Resolve symlinks in a path's ancestors, keeping its final component.
+
+    realpath() on the whole path would follow the file itself, which breaks
+    comparisons against a source that is deliberately an intra-repo symlink
+    (a repo's own CLAUDE.md -> AGENTS.md). Needed wherever paths recorded at
+    different times are compared: /var vs /private/var on macOS, or any ledger
+    written while a repository path still traversed a symlink.
+    """
+    if path is None:
+        return None
+    directory, name = os.path.split(path)
+    if not directory:
+        return path
+    return os.path.join(os.path.realpath(directory), name)
 
 
 def _owner(roots, path):
@@ -722,6 +745,87 @@ def write_ledger(path, created_links):
                      for item in sorted(created_links.items()))
 
 
+def prune(args):
+    """Remove links we created that the environments no longer offer.
+
+    Adding a pattern to a .dotignore does not unlink anything: the file still
+    exists in the environment, so the dangling-link cleanup in update() never
+    fires, and the file simply drops out of the tree. The result is a working
+    symlink to a file dotfiler no longer manages, which would linger forever.
+    This is what removes those.
+
+    Deliberately a separate command rather than part of update(): update
+    computes its install actions against the un-pruned filesystem, so pruning
+    inside it could remove a path those actions still assume exists, and the two
+    removals would then collide.
+
+    Conservative by construction. A link is only removed when we recorded it, it
+    still points where we recorded, and its environment either no longer has the
+    file or now ignores it. Anything pointing outside the configured
+    environments is reported and left alone.
+    """
+    dry_run = args['--dry']
+    envset = load_envset(args)
+    path = ledger_path(args)
+    ledger = read_ledger(path, args)
+    fs = RealFS()
+
+    actions = []
+    keep = {}
+    dropped = 0
+    for link, source in sorted(ledger.items()):
+        if not fs.exists(link):
+            # Already gone. Nothing to remove, just stop claiming it.
+            log_verbose('record dropped, link no longer exists: {0}'.format(link))
+            dropped += 1
+            continue
+
+        # The ledger may have been written before a path's ancestors were
+        # resolved, so compare resolved forms on both sides.
+        source_key = _resolve_parents(source)
+
+        owner = envset.owns(source_key)
+        if owner is None:
+            # Could be an environment that left the config. We have no basis for
+            # deciding, so say so and keep both the link and the record.
+            log_error('{0} -> {1} points outside every configured '
+                      'environment; leaving it alone.'.format(link, source))
+            keep[link] = source
+            continue
+
+        if not (fs.is_symlink(link)
+                and _resolve_parents(
+                    _resolve_link(link, fs.get_symlink_target(link))) == source_key):
+            # The path exists but is not our symlink any more — typically a
+            # directory that became a real one so a tool could write into it, or
+            # a file some installer replaced. The record asserts we own it, which
+            # is no longer true, so drop the record. Nothing on disk is touched.
+            log_verbose('record dropped, no longer our symlink: {0}'.format(link))
+            dropped += 1
+            continue
+
+        missing = not fs.exists(source)
+        ignored = owner.ignore_re.match(os.path.basename(source)) is not None
+        if missing or ignored:
+            log_verbose('{0}: {1}'.format(
+                'gone from ' + owner.label if missing
+                else 'now ignored by ' + owner.label, source))
+            actions.append(('rm', link))
+        else:
+            keep[link] = source
+
+    processor = processor_dry if dry_run else processor_real
+    processor(actions, {}, fs)
+
+    print('{0} link(s) {1}, {2} stale record(s) {3}, {4} kept.'.format(
+        len(actions), 'would be removed' if dry_run else 'removed',
+        dropped, 'would be dropped' if dry_run else 'dropped',
+        len(keep)))
+
+    if not dry_run:
+        write_ledger(path, keep)
+
+
 def envs(args):
     """Print the resolved environments, for humans or for other tools.
 
@@ -883,4 +987,5 @@ def add(args):
 COMMANDS = dict(update=update,
                 status=status,
                 add=add,
-                envs=envs)
+                envs=envs,
+                prune=prune)

@@ -688,3 +688,110 @@ def test_no_ignore_patterns_ignores_nothing():
 
 
 # END: environment layer
+
+
+# START: per-env ignore and prune
+
+
+def test_per_env_ignore_is_independent():
+    """A pattern in one environment's .dotignore must not affect another."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b = os.path.join(tmp, 'a'), os.path.join(tmp, 'b')
+        for d in (a, b):
+            os.mkdir(d)
+            open(os.path.join(d, 'shared.md'), 'w').close()
+        with open(os.path.join(a, '.dotignore'), 'w') as f:
+            f.write('shared.md\n')
+
+        envset = EnvSet.from_specs([(a, None, None), (b, None, None)])
+        tree = create_tree_from_filesystem(envset)
+
+        names = sorted(node.name for node in tree)
+        # a/shared.md ignored, b/shared.md kept, and neither .dotignore linked.
+        eq_(['shared.md'], names)
+        eq_(['b'], tree[0].envs)
+
+
+def test_env_dotignore_is_never_linked():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        env_dir = os.path.join(tmp, 'env')
+        os.mkdir(env_dir)
+        open(os.path.join(env_dir, '.dotignore'), 'w').close()
+        open(os.path.join(env_dir, '.keepme'), 'w').close()
+
+        envset = EnvSet.from_specs([(env_dir, None, None)])
+        eq_(['.keepme'], sorted(n.name for n in create_tree_from_filesystem(envset)))
+
+
+def _prune_fixture(tmp):
+    """An environment, a $HOME, one linked file, and a ledger describing it."""
+    env_dir = os.path.join(tmp, 'env')
+    home = os.path.join(tmp, 'home')
+    state = os.path.join(tmp, 'state')
+    os.makedirs(env_dir)
+    os.makedirs(home)
+    os.makedirs(state)
+
+    source = os.path.join(env_dir, '.zshrc')
+    link = os.path.join(home, '.zshrc')
+    open(source, 'w').close()
+    os.symlink(source, link)
+    write_ledger(os.path.join(state, 'created-links'), {link: source})
+
+    return {'--dry': False, '--verbose': False, '--home-dir': home,
+            '--state-dir': state, '--env': [env_dir], '--base-dir': None}, link, source
+
+
+def test_prune_removes_a_link_that_became_ignored():
+    """The motivating case: adding a pattern does not itself unlink anything."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        args, link, source = _prune_fixture(tmp)
+        with open(os.path.join(os.path.dirname(source), '.dotignore'), 'w') as f:
+            f.write('.zshrc\n')
+
+        prune(args)
+        eq_(False, os.path.lexists(link))
+        eq_(True, os.path.exists(source))        # the file itself is untouched
+
+
+def test_prune_leaves_a_still_managed_link_alone():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        args, link, source = _prune_fixture(tmp)
+        prune(args)
+        eq_(True, os.path.lexists(link))
+
+
+def test_prune_dry_run_changes_nothing():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        args, link, source = _prune_fixture(tmp)
+        with open(os.path.join(os.path.dirname(source), '.dotignore'), 'w') as f:
+            f.write('.zshrc\n')
+        args['--dry'] = True
+
+        prune(args)
+        eq_(True, os.path.lexists(link))
+
+
+def test_prune_does_not_touch_paths_outside_configured_envs():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        args, link, source = _prune_fixture(tmp)
+        outside = os.path.join(tmp, 'elsewhere')
+        os.makedirs(outside)
+        stray_source = os.path.join(outside, '.vimrc')
+        stray_link = os.path.join(args['--home-dir'], '.vimrc')
+        open(stray_source, 'w').close()
+        os.symlink(stray_source, stray_link)
+        write_ledger(os.path.join(args['--state-dir'], 'created-links'),
+                     {link: source, stray_link: stray_source})
+
+        prune(args)
+        eq_(True, os.path.lexists(stray_link))
+
+
+# END: per-env ignore and prune

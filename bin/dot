@@ -18,6 +18,7 @@ Usage:
   dot update [--dry] [--verbose] [--env=<path>]... [--base-dir=<dir>] [--home-dir=<dir>] [--state-dir=<dir>] [--skip-pull]
   dot status [--verbose] [--env=<path>]... [--base-dir=<dir>]
   dot envs [--json] [--env=<path>]... [--base-dir=<dir>] [--home-dir=<dir>] [--state-dir=<dir>]
+  dot prune [--dry] [--verbose] [--env=<path>]... [--base-dir=<dir>] [--home-dir=<dir>] [--state-dir=<dir>]
   dot add [--into=<dir>] [--env=<path>]... [--base-dir=<dir>] [--verbose] <url>...
   dot (-h | --help)
   dot --version
