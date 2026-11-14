@@ -713,6 +713,21 @@ def test_per_env_ignore_is_independent():
         eq_(['b'], tree[0].envs)
 
 
+def test_ignored_directory_takes_its_contents_along():
+    """A pattern naming a directory ignores the files under it."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        env_dir = os.path.join(tmp, 'env')
+        os.makedirs(os.path.join(env_dir, 'tools', 'proj'))
+        open(os.path.join(env_dir, 'tools', 'proj', 'main.py'), 'w').close()
+        open(os.path.join(env_dir, '.zshrc'), 'w').close()
+        with open(os.path.join(env_dir, '.dotignore'), 'w') as f:
+            f.write('tools\n')
+
+        tree = create_tree_from_filesystem(EnvSet.from_specs([(env_dir, None, None)]))
+        eq_(['.zshrc'], sorted(node.name for node in tree))
+
+
 def test_env_dotignore_is_never_linked():
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -755,6 +770,26 @@ def test_prune_removes_a_link_that_became_ignored():
         prune(args)
         eq_(False, os.path.lexists(link))
         eq_(True, os.path.exists(source))        # the file itself is untouched
+
+
+def test_prune_removes_a_link_under_a_directory_that_became_ignored():
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        args, link, source = _prune_fixture(tmp)
+        env_dir = os.path.dirname(source)
+        os.makedirs(os.path.join(env_dir, 'tools'))
+        inner_source = os.path.join(env_dir, 'tools', 'proj')
+        inner_link = os.path.join(args['--home-dir'], 'tools')
+        os.mkdir(inner_source)
+        os.symlink(os.path.join(env_dir, 'tools'), inner_link)
+        write_ledger(os.path.join(args['--state-dir'], 'created-links'),
+                     {link: source, inner_link: os.path.join(env_dir, 'tools')})
+        with open(os.path.join(env_dir, '.dotignore'), 'w') as f:
+            f.write('tools\n')
+
+        prune(args)
+        eq_(False, os.path.lexists(inner_link))
+        eq_(True, os.path.lexists(link))           # unrelated link kept
 
 
 def test_prune_leaves_a_still_managed_link_alone():

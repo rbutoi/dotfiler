@@ -233,6 +233,19 @@ class Env(object):
         self.ignore_patterns = list(ignore_patterns)
         self.ignore_re = _compile_ignore(self.ignore_patterns)
 
+    def ignores(self, path):
+        """True if any component of path, relative to the root, is ignored.
+
+        A pattern names a file *or a directory*, and a directory takes
+        everything under it along. Matching file basenames alone let
+        `benchmarks` and `tools` through: the files inside them have other
+        names, so update linked ~/benchmarks while prune, which tested the link's
+        own basename, would have removed it again.
+        """
+        rel = os.path.relpath(path, self.root)
+        return any(self.ignore_re.match(part) is not None
+                   for part in rel.split(os.sep))
+
         if os.sep in self.label:
             raise ValueError(
                 'Environment label {0!r} must not contain {1!r}'.format(
@@ -404,7 +417,9 @@ def create_tree_from_filesystem(envset):
 
     for env in envset:
         for root, dirs, files in os.walk(env.root):
-            dirs[:] = [d for d in dirs if d not in ignored_dirs]
+            # Ignore patterns apply to directory names too (see Env.ignores).
+            dirs[:] = [d for d in dirs if d not in ignored_dirs
+                       and env.ignore_re.match(d) is None]
             files[:] = [f for f in files if env.ignore_re.match(f) is None]
 
             for filename in files:
@@ -805,7 +820,7 @@ def prune(args):
             continue
 
         missing = not fs.exists(source)
-        ignored = owner.ignore_re.match(os.path.basename(source)) is not None
+        ignored = owner.ignores(source_key)
         if missing or ignored:
             log_verbose('{0}: {1}'.format(
                 'gone from ' + owner.label if missing
