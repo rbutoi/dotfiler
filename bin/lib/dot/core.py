@@ -34,6 +34,9 @@ DEFAULT_IGNORE = (
     r'.*\.sw.',
     '.gitattributes',
     r'\.dotignore',
+    # Python's bytecode cache appears beside any script that gets imported (a
+    # test run is enough) and is never a dotfile.
+    '__pycache__',
 )
 
 
@@ -233,23 +236,24 @@ class Env(object):
         self.ignore_patterns = list(ignore_patterns)
         self.ignore_re = _compile_ignore(self.ignore_patterns)
 
-    def ignores(self, path):
-        """True if any component of path, relative to the root, is ignored.
-
-        A pattern names a file *or a directory*, and a directory takes
-        everything under it along. Matching file basenames alone let
-        `benchmarks` and `tools` through: the files inside them have other
-        names, so update linked ~/benchmarks while prune, which tested the link's
-        own basename, would have removed it again.
-        """
-        rel = os.path.relpath(path, self.root)
-        return any(self.ignore_re.match(part) is not None
-                   for part in rel.split(os.sep))
-
         if os.sep in self.label:
             raise ValueError(
                 'Environment label {0!r} must not contain {1!r}'.format(
                     self.label, os.sep))
+
+    def ignores_name(self, name):
+        """True if a file or directory with this basename is ignored."""
+        return self.ignore_re.match(name) is not None
+
+    def ignores(self, path):
+        """True if path, or any directory above it within the root, is ignored.
+
+        A pattern names a file or a directory, and a directory takes everything
+        under it along, so a default like 'tags' also drops a directory of that
+        name at any depth.
+        """
+        rel = os.path.relpath(path, self.root)
+        return any(self.ignores_name(part) for part in rel.split(os.sep))
 
     def __repr__(self):
         return 'Env: {0} -> {1}'.format(self.label, self.root)
@@ -417,10 +421,9 @@ def create_tree_from_filesystem(envset):
 
     for env in envset:
         for root, dirs, files in os.walk(env.root):
-            # Ignore patterns apply to directory names too (see Env.ignores).
-            dirs[:] = [d for d in dirs if d not in ignored_dirs
-                       and env.ignore_re.match(d) is None]
-            files[:] = [f for f in files if env.ignore_re.match(f) is None]
+            dirs[:] = [d for d in dirs
+                       if d not in ignored_dirs and not env.ignores_name(d)]
+            files[:] = [f for f in files if not env.ignores_name(f)]
 
             for filename in files:
                 full_path = os.path.join(root, filename)

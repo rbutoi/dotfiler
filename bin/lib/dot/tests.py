@@ -713,6 +713,14 @@ def test_per_env_ignore_is_independent():
         eq_(['b'], tree[0].envs)
 
 
+def test_env_label_with_a_separator_is_rejected():
+    try:
+        Env('/tmp/x', label='a/b')
+    except ValueError:
+        return
+    raise AssertionError('a label containing os.sep was accepted')
+
+
 def test_ignored_directory_takes_its_contents_along():
     """A pattern naming a directory ignores the files under it."""
     import tempfile
@@ -777,13 +785,13 @@ def test_prune_removes_a_link_under_a_directory_that_became_ignored():
     with tempfile.TemporaryDirectory() as tmp:
         args, link, source = _prune_fixture(tmp)
         env_dir = os.path.dirname(source)
-        os.makedirs(os.path.join(env_dir, 'tools'))
+        # The link's own basename ('proj') matches nothing; only its parent does.
         inner_source = os.path.join(env_dir, 'tools', 'proj')
-        inner_link = os.path.join(args['--home-dir'], 'tools')
-        os.mkdir(inner_source)
-        os.symlink(os.path.join(env_dir, 'tools'), inner_link)
+        inner_link = os.path.join(args['--home-dir'], 'proj')
+        os.makedirs(inner_source)
+        os.symlink(inner_source, inner_link)
         write_ledger(os.path.join(args['--state-dir'], 'created-links'),
-                     {link: source, inner_link: os.path.join(env_dir, 'tools')})
+                     {link: source, inner_link: inner_source})
         with open(os.path.join(env_dir, '.dotignore'), 'w') as f:
             f.write('tools\n')
 
