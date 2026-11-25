@@ -234,16 +234,31 @@ class Env(object):
         self.label = label or os.path.basename(self.root)
         self.source = source            # config file this came from, for errors
         self.ignore_patterns = list(ignore_patterns)
-        self.ignore_re = _compile_ignore(self.ignore_patterns)
+        # A leading '/' anchors a pattern at the environment root, so it is
+        # tested against the root-relative path ('a/b/name') instead of every
+        # basename. Without it there is no way to drop a root-level file
+        # without also dropping its namesakes deeper down: ignoring a repo's own
+        # CLAUDE.md also dropped .claude/CLAUDE.md, the agent's user-level
+        # instructions, which must be linked.
+        self.ignore_re = _compile_ignore(
+            [p for p in self.ignore_patterns if not p.startswith('/')])
+        self.ignore_path_re = _compile_ignore(
+            [p[1:] for p in self.ignore_patterns if p.startswith('/')])
 
         if os.sep in self.label:
             raise ValueError(
                 'Environment label {0!r} must not contain {1!r}'.format(
                     self.label, os.sep))
 
-    def ignores_name(self, name):
-        """True if a file or directory with this basename is ignored."""
-        return self.ignore_re.match(name) is not None
+    def ignores_rel(self, rel):
+        """True if the file or directory at this root-relative path is ignored.
+
+        Only the entry itself is tested, not the directories above it; `ignores`
+        and the walk in create_tree_from_filesystem take care of those.
+        """
+        parts = rel.split(os.sep)
+        return (self.ignore_re.match(parts[-1]) is not None
+                or self.ignore_path_re.match('/'.join(parts)) is not None)
 
     def ignores(self, path):
         """True if path, or any directory above it within the root, is ignored.
@@ -252,8 +267,9 @@ class Env(object):
         under it along, so a default like 'tags' also drops a directory of that
         name at any depth.
         """
-        rel = os.path.relpath(path, self.root)
-        return any(self.ignores_name(part) for part in rel.split(os.sep))
+        parts = os.path.relpath(path, self.root).split(os.sep)
+        return any(self.ignores_rel(os.sep.join(parts[:i + 1]))
+                   for i in range(len(parts)))
 
     def __repr__(self):
         return 'Env: {0} -> {1}'.format(self.label, self.root)
@@ -421,9 +437,14 @@ def create_tree_from_filesystem(envset):
 
     for env in envset:
         for root, dirs, files in os.walk(env.root):
+            here = os.path.relpath(root, env.root)
+
+            def rel(name):
+                return name if here == os.curdir else os.path.join(here, name)
+
             dirs[:] = [d for d in dirs
-                       if d not in ignored_dirs and not env.ignores_name(d)]
-            files[:] = [f for f in files if not env.ignores_name(f)]
+                       if d not in ignored_dirs and not env.ignores_rel(rel(d))]
+            files[:] = [f for f in files if not env.ignores_rel(rel(f))]
 
             for filename in files:
                 full_path = os.path.join(root, filename)
@@ -863,6 +884,7 @@ def envs(args):
                       'configured_root': env.configured_root,
                       'source': env.source,
                       'ignore_regex': env.ignore_re.pattern,
+                      'ignore_path_regex': env.ignore_path_re.pattern,
                       'ignore_flags': ['IGNORECASE']}
                      for env in envset],
         }, indent=2))

@@ -736,6 +736,30 @@ def test_ignored_directory_takes_its_contents_along():
         eq_(['.zshrc'], sorted(node.name for node in tree))
 
 
+def test_leading_slash_anchors_a_pattern_at_the_root():
+    """'/CLAUDE.md' drops the root file but keeps .claude/CLAUDE.md, and the
+    walk and prune agree on it."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        env_dir = os.path.join(tmp, 'env')
+        os.makedirs(os.path.join(env_dir, '.claude'))
+        os.makedirs(os.path.join(env_dir, 'docs', 'sub'))
+        for rel in ('CLAUDE.md', '.claude/CLAUDE.md', 'docs/sub/notes.md'):
+            open(os.path.join(env_dir, rel), 'w').close()
+        with open(os.path.join(env_dir, '.dotignore'), 'w') as f:
+            f.write('/CLAUDE\\.md\n/docs/sub\n')
+
+        envset = EnvSet.from_specs([(env_dir, None, None)])
+        tree = create_tree_from_filesystem(envset)
+        eq_(['.claude'], sorted(node.name for node in tree))
+        eq_(['CLAUDE.md'], [node.name for node in tree[0].children])
+
+        env = list(envset)[0]
+        assert env.ignores(os.path.join(env.root, 'CLAUDE.md'))
+        assert not env.ignores(os.path.join(env.root, '.claude', 'CLAUDE.md'))
+        assert env.ignores(os.path.join(env.root, 'docs', 'sub', 'notes.md'))
+
+
 def test_env_dotignore_is_never_linked():
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:

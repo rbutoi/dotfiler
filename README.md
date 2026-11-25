@@ -175,6 +175,11 @@ How to ignore some files
 
 Edit a config file `~/.dotfiles/.dotignore` and add any regex patterns you need.
 
+Each pattern is a case-insensitive regex matched against the whole basename of every
+file and directory, at any depth. Start a pattern with `/` to anchor it at the
+environment root instead: it is then matched against the root-relative path, so
+`/CLAUDE\.md` drops the repo's own `CLAUDE.md` but still links `.claude/CLAUDE.md`.
+
 Environments
 ------------
 
