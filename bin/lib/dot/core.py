@@ -593,8 +593,7 @@ def create_install_actions(envset, home_dir, tree, filesystem):
             # now, add actions to create all intermediate directories
             # but only if there isn't such actions already
             mkdirs = []
-            # Whether this file's own parent directories hit an error. Checking
-            # the run's last action instead skipped every file after any error.
+            # Whether this file's own parent directories hit an error.
             blocked = False
             for i in range(1, len(path)):
                 dirname = os.path.join(home_dir, *path[:-i])
