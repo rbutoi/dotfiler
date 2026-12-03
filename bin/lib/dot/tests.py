@@ -786,6 +786,23 @@ def test_env_dotignore_is_never_linked():
         eq_(['.keepme'], sorted(n.name for n in create_tree_from_filesystem(envset)))
 
 
+def test_explicit_envs_still_read_the_machine_dotignore(monkeypatch):
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        config_dir = os.path.join(tmp, 'config')
+        env_dir = os.path.join(tmp, 'env')
+        os.makedirs(config_dir)
+        os.makedirs(env_dir)
+        with open(os.path.join(config_dir, 'dotignore'), 'w') as f:
+            f.write('/\\.bashrc\n')
+        for name in ('.bashrc', '.zshrc'):
+            open(os.path.join(env_dir, name), 'w').close()
+        monkeypatch.setenv('DOTFILER_CONFIG_DIR', config_dir)
+
+        envset = load_envset({'--env': [env_dir]})
+        eq_(['.zshrc'], sorted(n.name for n in create_tree_from_filesystem(envset)))
+
+
 def _prune_fixture(tmp):
     """An environment, a $HOME, one linked file, and a ledger describing it."""
     env_dir = os.path.join(tmp, 'env')

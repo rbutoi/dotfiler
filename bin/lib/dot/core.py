@@ -407,15 +407,18 @@ def load_envset(args):
     --env wins (bootstrap and escape hatch), then the config directory, then the
     deprecated --base-dir subdirectory scan.
     """
+    config_dir = default_config_dir()
+    # The machine's own ignore file applies however the environments are named.
+    patterns = list(DEFAULT_IGNORE) + _read_ignore_file(
+        os.path.join(config_dir, 'dotignore'))
+
     explicit = args.get('--env') or []
     if explicit:
-        return EnvSet.from_specs([(path, None, '--env') for path in explicit])
+        return EnvSet.from_specs([(path, None, '--env') for path in explicit],
+                                 global_patterns=patterns)
 
-    config_dir = default_config_dir()
     specs = _read_config(config_dir)
     if specs:
-        patterns = list(DEFAULT_IGNORE) + _read_ignore_file(
-            os.path.join(config_dir, 'dotignore'))
         return EnvSet.from_specs(specs, global_patterns=patterns)
 
     base_dir = args.get('--base-dir')
