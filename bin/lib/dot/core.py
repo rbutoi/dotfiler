@@ -593,6 +593,9 @@ def create_install_actions(envset, home_dir, tree, filesystem):
             # now, add actions to create all intermediate directories
             # but only if there isn't such actions already
             mkdirs = []
+            # Whether this file's own parent directories hit an error. Checking
+            # the run's last action instead skipped every file after any error.
+            blocked = False
             for i in range(1, len(path)):
                 dirname = os.path.join(home_dir, *path[:-i])
 
@@ -606,13 +609,14 @@ def create_install_actions(envset, home_dir, tree, filesystem):
                         else:
                             push_action('error', 'Intermediate directory {0} is a symlink to {1}, please remove it manually.'.format(
                                 dirname, raw_dir_target))
+                            blocked = True
                             break
                 else:
                     action = ('mkdir', dirname)
                     if action not in actions:
                         mkdirs.insert(0, action)
 
-            if not actions or actions[-1][0] != 'error':
+            if not blocked:
                 push_actions(mkdirs)
 
                 if symlink_to_some_other_dotfile:

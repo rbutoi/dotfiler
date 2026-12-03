@@ -258,6 +258,20 @@ def test_actions_file_exists():
         actions)
 
 
+def test_actions_file_exists_does_not_skip_later_files():
+    """A real file in the way is reported, and the files after it are still linked."""
+    filesystem = FakeFilesystem("/home/art/.bashrc")
+    tree = create_tree("""
+    base/.bashrc
+    base/.zsh/aliases
+    """)
+
+    actions = create_install_actions(ENVS, home_dir, tree, filesystem)
+    eq_([('error', 'File /home/art/.bashrc already exists, can\'t make symlink instead of it.'),
+         ('link', '/home/art/.dotfiles/base/.zsh', '/home/art/.zsh')],
+        actions)
+
+
 def test_actions_link_exists_and_its_not_to_dotfiles():
     """Симлинк есть и ведет не внутрь .dotfiles - показать сообщение об ошибке."""
     filesystem = FakeFilesystem("/home/art/.zshrc -> /home/art/.zsh/zshrc")
