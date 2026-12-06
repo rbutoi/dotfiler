@@ -307,13 +307,11 @@ class EnvSet(object):
         return self._by_label[label].root
 
     def owns(self, path):
-        """The environment containing path, or None."""
+        """The most specific environment containing path, or None."""
         if path is None:
             return None
-        for env in self.envs:
-            if _within(path, env.root):
-                return env
-        return None
+        matches = [env for env in self.envs if _within(path, env.root)]
+        return max(matches, key=lambda env: len(env.root)) if matches else None
 
     @classmethod
     def from_specs(cls, specs, global_patterns=DEFAULT_IGNORE):
@@ -499,13 +497,11 @@ def _resolve_parents(path):
 
 
 def _owner(roots, path):
-    """The first root that contains path, or None if no root does."""
+    """The most specific root that contains path, or None if no root does."""
     if path is None:
         return None
-    for root in roots:
-        if _within(path, root):
-            return root
-    return None
+    matches = [root for root in roots if _within(path, root)]
+    return max(matches, key=len) if matches else None
 
 
 def create_install_actions(envset, home_dir, tree, filesystem):

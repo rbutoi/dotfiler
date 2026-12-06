@@ -892,6 +892,41 @@ def test_prune_does_not_touch_paths_outside_configured_envs():
         eq_(True, os.path.lexists(stray_link))
 
 
+def test_nested_env_claims_ownership_over_ignored_parent_dir():
+    """A nested sub-env must not be pruned when its parent ignores the subdir."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        parent = os.path.join(tmp, 'dotfiles')
+        sub = os.path.join(parent, 'profiles', 'work')
+        home = os.path.join(tmp, 'home')
+        state = os.path.join(tmp, 'state')
+        os.makedirs(sub)
+        os.makedirs(home)
+        os.makedirs(state)
+
+        with open(os.path.join(parent, '.dotignore'), 'w') as f:
+            f.write('/profiles\n')
+
+        parent_src = os.path.join(parent, '.zshrc')
+        sub_src = os.path.join(sub, '.workrc')
+        open(parent_src, 'w').close()
+        open(sub_src, 'w').close()
+
+        args = {
+            '--dry': False, '--verbose': False, '--home-dir': home,
+            '--state-dir': state, '--env': [parent, sub], '--base-dir': None,
+            '--force': False, '--skip-pull': True,
+        }
+        update(args)
+        eq_(parent_src, os.readlink(os.path.join(home, '.zshrc')))
+        eq_(sub_src, os.readlink(os.path.join(home, '.workrc')))
+
+        prune(args)
+        eq_(True, os.path.lexists(os.path.join(home, '.zshrc')))
+        eq_(True, os.path.lexists(os.path.join(home, '.workrc')))
+
+
 # END: per-env ignore and prune
 
 
