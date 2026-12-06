@@ -1,11 +1,16 @@
 # coding: utf-8
 from __future__ import absolute_import
 
+import ast
 import os
 import re
 import subprocess
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 from itertools import groupby
 from .real_filesystem import RealFS
@@ -378,12 +383,77 @@ def _config_files(config_dir):
     return files
 
 
+def _strip_toml_comment(line):
+    """Strip a '#' comment outside single- or double-quoted strings."""
+    in_quote = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == '\\':
+            escaped = True
+        elif ch in ('"', "'"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+        elif ch == '#' and in_quote is None:
+            return line[:idx].strip()
+    return line.strip()
+
+
+def _parse_toml_string(raw, path, lineno):
+    if (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'):
+        try:
+            value = ast.literal_eval(raw)
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError('{0}:{1}: invalid string {2!r}'.format(
+                path, lineno, raw)) from exc
+        if isinstance(value, str):
+            return value
+    if (len(raw) >= 2 and raw[0] == "'" and raw[-1] == "'"):
+        return raw[1:-1]
+    raise ValueError('{0}:{1}: expected quoted string, got {2!r}'.format(
+        path, lineno, raw))
+
+
+def _load_toml_env_config(path):
+    """Load config.toml/conf.d/*.toml, falling back from tomllib on Python < 3.11."""
+    if tomllib is not None:
+        with open(path, 'rb') as f:
+            return tomllib.load(f)
+
+    entries = []
+    current = None
+    with open(path, 'r', encoding='utf-8') as f:
+        for lineno, raw_line in enumerate(f, 1):
+            line = _strip_toml_comment(raw_line)
+            if not line:
+                continue
+            if line == '[[env]]':
+                current = {}
+                entries.append(current)
+                continue
+            if line.startswith('['):
+                raise ValueError('{0}:{1}: unsupported TOML section {2!r}'.format(
+                    path, lineno, line))
+            if current is None or '=' not in line:
+                raise ValueError('{0}:{1}: unexpected TOML line {2!r}'.format(
+                    path, lineno, line))
+            key, raw_val = line.split('=', 1)
+            key = key.strip()
+            if not key:
+                raise ValueError('{0}:{1}: empty TOML key'.format(path, lineno))
+            current[key] = _parse_toml_string(raw_val.strip(), path, lineno)
+    return {'env': entries}
+
+
 def _read_config(config_dir):
     """Environment specs from the config directory, in file order."""
     specs = []
     for path in _config_files(config_dir):
-        with open(path, 'rb') as f:
-            data = tomllib.load(f)
+        data = _load_toml_env_config(path)
         entries = data.get('env') or []
         if not isinstance(entries, list):
             raise ValueError('{0}: [[env]] must be a list of tables'.format(path))

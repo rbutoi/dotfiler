@@ -927,6 +927,32 @@ def test_nested_env_claims_ownership_over_ignored_parent_dir():
         eq_(True, os.path.lexists(os.path.join(home, '.workrc')))
 
 
+def test_toml_env_config_fallback_without_tomllib(monkeypatch):
+    """_load_toml_env_config parses [[env]] files when tomllib is absent (<3.11)."""
+    import tempfile
+    import dot.core as core
+
+    monkeypatch.setattr(core, 'tomllib', None)
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = os.path.join(tmp, 'machine.toml')
+        with open(cfg, 'w') as f:
+            f.write(
+                '# leading comment\n'
+                '\n'
+                '[[env]] # table comment\n'
+                'path = "~/dev/dotfiles/profiles/studio" # inline comment\n'
+                'label = "studio"\n'
+                '\n'
+                '[[env]]\n'
+                "path = '~/dev/#dir' # single quotes with # inside not stripped\n"
+            )
+        data = core._load_toml_env_config(cfg)
+        eq_({'env': [
+            {'path': '~/dev/dotfiles/profiles/studio', 'label': 'studio'},
+            {'path': '~/dev/#dir'},
+        ]}, data)
+
+
 # END: per-env ignore and prune
 
 
